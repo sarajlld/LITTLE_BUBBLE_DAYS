@@ -1,18 +1,75 @@
+<!--
+  작은 비눗방울의 날 (Little Bubble Days)
+  Author: 사라 (JALILVAND SARA)
+  Seoul National University of Science and Technology · UX Media Studio · 2026-2학기
+  © 2026 JALILVAND SARA. All rights reserved.
+  Libraries / assets:
+   - Google MediaPipe Tasks Vision (Hand Landmarker) — Apache License 2.0
+   - Google Fonts Gaegu and Gowun Dodum — SIL Open Font License 1.1
+   - Background music (assets/bgm.mp3) from Pixabay — Pixabay Content License
+-->
 <!doctype html>
 <html lang="ko">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
   <meta name="theme-color" content="#d5eeff" />
-  <meta name="description" content="손동작으로 돌아가는 어린 시절의 비눗방울 놀이" />
-  <title>작은 비눗방울의 날</title>
+  <title>작은 비눗방울의 날 | 손으로 터뜨리는 어린 시절 비눗방울 놀이</title>
+  <meta name="description" content="카메라 앞에서 손으로, 또는 마우스로 비눗방울을 터뜨리는 어린이 놀이 게임. 욕조 속 비눗방울, 고무 오리, 김 서린 거울까지 따뜻한 그림책 같은 하루를 놀아 보세요." />
+  <meta name="keywords" content="작은 비눗방울의 날, 비눗방울, 비눗방울 게임, 손 인식 게임, 웹캠 게임, 어린이 게임, 인터랙티브 미디어, 서울과학기술대학교, UX 미디어 스튜디오, Little Bubble Days" />
+  <meta name="author" content="사라 (JALILVAND SARA)" />
+  <meta name="robots" content="index,follow" />
+  <link rel="canonical" href="https://sarajlld.github.io/LITTLE-BUBBLE-DAY/" />
+  <link rel="icon" type="image/png" href="./favicon.png" />
+  <link rel="apple-touch-icon" href="./favicon.png" />
+  <meta property="og:type" content="website" />
+  <meta property="og:title" content="작은 비눗방울의 날 | 손으로 터뜨리는 어린 시절 비눗방울 놀이" />
+  <meta property="og:description" content="카메라 앞에서 손으로, 또는 마우스로 비눗방울을 터뜨리는 어린이 놀이 게임. 욕조 속 비눗방울, 고무 오리, 김 서린 거울까지 따뜻한 그림책 같은 하루를 놀아 보세요." />
+  <meta property="og:url" content="https://sarajlld.github.io/LITTLE-BUBBLE-DAY/" />
+  <meta property="og:image" content="https://sarajlld.github.io/LITTLE-BUBBLE-DAY/thumbnail.jpg" />
+  <meta property="og:image:secure_url" content="https://sarajlld.github.io/LITTLE-BUBBLE-DAY/thumbnail.jpg" />
+  <meta property="og:image:type" content="image/jpeg" />
+  <meta property="og:image:width" content="720" />
+  <meta property="og:image:height" content="480" />
+  <meta property="og:image:alt" content="작은 비눗방울의 날 첫 화면" />
+  <meta property="og:locale" content="ko_KR" />
+  <meta property="og:site_name" content="작은 비눗방울의 날" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="작은 비눗방울의 날 | 손으로 터뜨리는 어린 시절 비눗방울 놀이" />
+  <meta name="twitter:description" content="카메라 앞에서 손으로, 또는 마우스로 비눗방울을 터뜨리는 어린이 놀이 게임. 욕조 속 비눗방울, 고무 오리, 김 서린 거울까지 따뜻한 그림책 같은 하루를 놀아 보세요." />
+  <meta name="twitter:image" content="https://sarajlld.github.io/LITTLE-BUBBLE-DAY/thumbnail.jpg" />
+  <meta name="twitter:image:alt" content="작은 비눗방울의 날 첫 화면" />
+  <script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "VideoGame",
+  "name": "작은 비눗방울의 날",
+  "alternateName": "Little Bubble Days",
+  "description": "카메라 앞에서 손으로, 또는 마우스로 비눗방울을 터뜨리는 어린이 놀이 게임. 욕조 속 비눗방울, 고무 오리, 김 서린 거울까지 따뜻한 그림책 같은 하루를 놀아 보세요.",
+  "author": {"@type": "Person", "name": "사라 (JALILVAND SARA)", "alternateName": "JALILVAND SARA"},
+  "inLanguage": "ko",
+  "url": "https://sarajlld.github.io/LITTLE-BUBBLE-DAY/",
+  "image": "https://sarajlld.github.io/LITTLE-BUBBLE-DAY/thumbnail.jpg",
+  "dateCreated": "2026",
+  "genre": "interactive",
+  "copyrightHolder": {"@type": "Person", "name": "JALILVAND SARA"},
+  "copyrightYear": 2026
+}
+  </script>
   <!-- Approved V4 typefaces: intentionally unchanged. -->
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Gaegu:wght@400;700&family=Gowun+Dodum&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="./styles.css" />
+  <link rel="stylesheet" href="./styles.css?v=2033" />
 </head>
 <body>
+  <!-- V19.4: four tiny filters, swapped every ~160 ms, make the paper outlines "boil" like hand-drawn animation. -->
+  <svg class="boil-defs" width="0" height="0" aria-hidden="true" focusable="false">
+    <filter id="boil0"><feTurbulence type="fractalNoise" baseFrequency=".045" numOctaves="2" seed="3" result="n"/><feDisplacementMap in="SourceGraphic" in2="n" scale="6" xChannelSelector="R" yChannelSelector="G"/></filter>
+    <filter id="boil1"><feTurbulence type="fractalNoise" baseFrequency=".045" numOctaves="2" seed="11" result="n"/><feDisplacementMap in="SourceGraphic" in2="n" scale="6" xChannelSelector="R" yChannelSelector="G"/></filter>
+    <filter id="boil2"><feTurbulence type="fractalNoise" baseFrequency=".045" numOctaves="2" seed="27" result="n"/><feDisplacementMap in="SourceGraphic" in2="n" scale="6" xChannelSelector="R" yChannelSelector="G"/></filter>
+    <filter id="boil3"><feTurbulence type="fractalNoise" baseFrequency=".045" numOctaves="2" seed="42" result="n"/><feDisplacementMap in="SourceGraphic" in2="n" scale="6" xChannelSelector="R" yChannelSelector="G"/></filter>
+  </svg>
   <main id="world" class="world" data-scene="illustration">
     <div class="illustration" aria-hidden="true"></div>
     <div class="soap-background" aria-hidden="true"></div>
@@ -28,19 +85,22 @@
     <section id="permissionScreen" class="layer" aria-label="카메라 사용 권한">
       <div class="paper-box permission-box">
         <h1>작은 비눗방울의 날</h1>
-        <p class="sentence">손끝으로 어린 시절의 비눗방울을 다시 만나 볼까요?</p>
-        <button id="allowCamera" class="paper-button" type="button">카메라 허용하기</button>
+        <p class="sentence">손이나 마우스로 놀아요.</p>
+        <div class="mode-buttons">
+          <button id="allowCamera" class="paper-button" type="button">손으로 놀기</button>
+          <button id="playMouse" class="paper-button" type="button">마우스로 놀기</button>
+        </div>
         <p id="cameraWarning" class="warning sentence" role="status" aria-live="polite" hidden></p>
       </div>
     </section>
 
     <section id="navigationScreen" class="layer" aria-label="손가락으로 클릭하는 방법" hidden>
       <div class="paper-box navigation-card">
-        <h2>검지로 0.25초 동안 선택해요!</h2>
+        <h2 id="navTitle">검지로 버튼을 골라요</h2>
         <canvas id="navGuideDemo" width="360" height="200" aria-hidden="true"></canvas>
-        <p class="sentence">분홍색 점이 검지 끝에 따라와요.</p>
-        <p class="sentence">검지를 버튼 위에 0.25초 동안 올려두면 자동으로 클릭돼요!</p>
-        <p class="sentence">모든 버튼은 검지로 선택하고, 비눗방울은 엄지와 검지로 터뜨려요.</p>
+        <p id="navLine1" class="sentence">버튼 위에서 잠깐 기다려요.</p>
+        <p id="navLine2" class="sentence">비눗방울은 엄지와 검지로 터뜨려요.</p>
+        <p id="navLine3" class="sentence">마우스로 눌러도 돼요.</p>
         <button id="navGuideContinue" class="paper-button" type="button">알겠어요!</button>
       </div>
     </section>
@@ -48,7 +108,7 @@
     <section id="storyScreen" class="layer" aria-label="어린 시절의 이야기" hidden>
       <div class="paper-box intro-box">
         <h2>어릴 적 기억나요?</h2>
-        <p class="sentence">비누로 거품을 만들며 놀던 날을 기억하나요?</p>
+        <p class="sentence">비누 거품으로 놀던 날이 떠오르나요?</p>
         <button id="storyStart" class="paper-button" type="button">기억 속으로 들어가기</button>
       </div>
     </section>
@@ -82,6 +142,7 @@
         <button id="playBtn" class="sketch-tab" type="button" disabled>계속하기</button>
         <button id="restartBtn" class="sketch-tab" type="button">다시 시작</button>
         <button id="backStageBtn" class="sketch-tab" type="button">이전 단계</button>
+        <button id="nextStageBtn" class="sketch-tab" type="button">다음 단계</button>
       </div>
       <div id="runHistory" class="run-history" hidden>
         <div class="record-heading">최고 기록</div>
@@ -129,6 +190,17 @@
       </div>
     </section>
 
+    <section id="stageCard" class="layer stage-card-layer" aria-label="이야기 카드" hidden>
+      <div class="paper-box stage-card">
+        <small id="stageCardTop"></small>
+        <h2 id="stageCardTitle"></h2>
+        <svg class="crayon-underline" viewBox="0 0 220 16" aria-hidden="true">
+          <path d="M5 9.5 C32 4.5 60 12.5 96 7.5 S158 5 184 9.5 S206 6.5 214 8" />
+          <path class="second" d="M12 11.5 C48 8.5 88 13 126 10 S181 9 205 11" />
+        </svg>
+      </div>
+    </section>
+
     <section id="messageScreen" class="layer" aria-label="놀이 안내" hidden>
       <div class="paper-box message-card"><h2 id="messageTitle" class="sentence"></h2><div id="messageBody" class="message-body"></div><canvas id="gestureDemo" class="gesture-demo" width="400" height="250" aria-hidden="true" hidden></canvas><button id="messageContinue" class="paper-button" type="button">시작하기</button></div>
     </section>
@@ -136,26 +208,57 @@
     <!-- 3.5-second pinch-only tutorial; automatically and reliably disappears before countdown. -->
     <section id="gestureGuide" class="gesture-guide" role="status" aria-label="손가락 동작 안내" hidden>
       <div class="paper-box gesture-guide-card">
-        <h2>엄지와 검지로 터뜨려요!</h2>
+        <h2 id="guideTitle">엄지와 검지로 터뜨려요!</h2>
         <div class="gesture-guide-grid">
           <div class="gesture-guide-way">
             <canvas id="guidePinch" width="320" height="210" aria-hidden="true"></canvas>
-            <strong>엄지와 검지를 붙여 주세요!</strong>
+            <strong id="guideWay">엄지와 검지를 붙여 주세요!</strong>
           </div>
         </div>
-        <p class="guide-footer">비눗방울 위에서 엄지와 검지를 붙이면 터져요.</p>
+        <p id="guideFooter" class="guide-footer">비눗방울 위에서 엄지와 검지를 붙이면 터져요.</p>
+        <p id="guideMouse" class="guide-footer guide-mouse">마우스로 눌러도 돼요.</p>
         <div class="guide-progress-track"><span class="guide-progress-fill" id="guideProgress"></span></div>
       </div>
+    </section>
+
+    <!-- V19: foggy bathroom mirror. Wiping happens only while the gameplay sensor sees a pinch. -->
+    <section id="mirrorScreen" class="layer mirror-layer" aria-label="김 서린 거울" hidden>
+      <div id="mirrorTimer" class="timer-cloud mirror-timer">남은 시간 <strong id="mirrorTimeValue">40</strong>초</div>
+      <div class="mirror-frame">
+        <div class="mirror-glass">
+          <canvas id="mirrorGlass" width="1280" height="960" aria-hidden="true"></canvas>
+          <canvas id="mirrorSteam" width="1280" height="960" role="img" aria-label="김 서린 거울"></canvas>
+        </div>
+        <canvas id="mirrorFrameArt" width="1400" height="1080" aria-hidden="true"></canvas>
+      </div>
+      <div class="mirror-tools">
+        <button id="mirrorUndo" class="paper-button" type="button" disabled>되돌리기</button>
+        <button id="mirrorClear" class="paper-button" type="button" disabled>다 지우기</button>
+      </div>
+      <button id="mirrorDone" class="paper-button" type="button">다 그렸어요</button>
+      <p id="mirrorNote" class="mirror-note"></p>
     </section>
 
     <section id="resultScreen" class="layer" aria-label="최종 기록" hidden>
       <div class="paper-box result-card">
         <h2 id="finalPlayer">오늘의 기록</h2>
+        <figure id="resultMirrorFigure" class="result-mirror" hidden>
+          <div class="result-mirror-frame">
+            <img id="resultMirrorImg" alt="거울에 그린 그림" draggable="false" />
+            <canvas id="resultMirrorFrame" width="700" height="540" aria-hidden="true"></canvas>
+          </div>
+          <figcaption>거울에 그린 그림</figcaption>
+        </figure>
         <p class="final-total">오늘의 총점 <strong id="finalTotalScore">0</strong>점</p>
         <p id="finalRank" class="final-rank">현재 최고 기록 순위</p>
         <div class="full-ranking" aria-label="모든 플레이어의 최고 점수">
           <div class="full-ranking-head"><span>순위</span><span>이름</span><span>점수</span></div>
           <div id="finalRankingList" class="full-ranking-list"></div>
+        </div>
+        <div class="rank-pager">
+          <button id="rankPrev" class="paper-button small" type="button">이전</button>
+          <span id="rankPage" class="rank-page">1 / 1</span>
+          <button id="rankNext" class="paper-button small" type="button">다음</button>
         </div>
         <div class="result-buttons">
           <button id="goHome" class="paper-button" type="button">다시 놀기</button>
@@ -166,6 +269,19 @@
 
     <button id="homeResetBtn" class="paper-button small home-reset-button" type="button" hidden>집으로 들어가기</button>
 
+    <!-- V19.9: sound on/off (hand-drawn crayon speaker) and the copyright line; both are on every screen -->
+    <button id="soundIconBtn" class="sound-icon-btn" type="button" data-state="off" aria-pressed="false" aria-label="소리 켜기">
+      <svg viewBox="0 0 56 56" aria-hidden="true" focusable="false">
+        <path class="shade" transform="translate(2.4 3)" d="M9 12 Q27 5 47 10 Q52 28 46 47 Q27 52 10 46 Q4 28 9 12Z"/>
+        <path class="plate" d="M9 12 Q27 5 47 10 Q52 28 46 47 Q27 52 10 46 Q4 28 9 12Z"/>
+        <path class="pencil" d="M11.5 14.5 Q28 9 44.5 12.5 Q49 29 43.5 44"/>
+        <path class="spk" d="M12 23.5 L19.5 23 L29 15.5 Q31 14.4 31 17 L30.6 39.5 Q30.4 41.6 28.6 40.2 L19.8 33.4 L12.8 33.2 Q11 33 11.2 31 Z"/>
+        <g class="waves"><path d="M36 22.5 Q40.5 28 36.2 34"/><path d="M40.5 17.5 Q48 28 41 39.5"/></g>
+        <g class="cross"><path d="M36 22 L45.5 34.5"/><path d="M45.8 21.6 L36.4 34.2"/></g>
+      </svg>
+    </button>
+    <div class="copyright">Copyright © JALILVAND SARA. All rights reserved.</div>
+
     <div id="backTransition" class="back-transition" aria-live="polite" hidden>
       <div id="backTransitionBubbles" class="back-transition-bubbles" aria-hidden="true"></div>
       <div class="paper-box back-transition-card"><p id="backTransitionMessage">이전 단계로 돌아가고 있어요...</p></div>
@@ -175,6 +291,6 @@
     <div id="thumbMarker" class="finger-marker thumb-marker" hidden aria-hidden="true"></div>
     <div id="indexMarker" class="finger-marker index-marker" hidden aria-hidden="true"></div>
   </main>
-  <script type="module" src="./game.js"></script>
+  <script type="module" src="./game.js?v=2033"></script>
 </body>
 </html>

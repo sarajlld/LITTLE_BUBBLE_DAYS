@@ -1,26 +1,69 @@
-/* Little Bubble Days V18 — index-only 250ms dwell selection and independent pinch gameplay.
+/*
+ 작은 비눗방울의 날 (Little Bubble Days)
+   Author: 사라 (JALILVAND SARA)
+   Seoul National University of Science and Technology · UX Media Studio · 2026-2학기
+   © 2026 JALILVAND SARA. All rights reserved.
+   Libraries / assets:
+    - Google MediaPipe Tasks Vision (Hand Landmarker) — Apache License 2.0
+    - Google Fonts Gaegu and Gowun Dodum — SIL Open Font License 1.1
+    - Background music (assets/bgm.mp3) from Pixabay — Pixabay Content License
+*/
+/* Little Bubble Days V19 — index-only 250ms dwell selection and independent pinch gameplay.
+   V19: age levels (LEVELS), age in rankings, rubber-duck stage, steamy-mirror ending.
    NAVIGATION DETECTOR: 250ms index fingertip hover for ALL buttons and menus (except
    initial physical camera consent); name/age may additionally use mouse+keyboard.
    GAMEPLAY DETECTOR: thumb + index pinch for popping bubbles and growing giant bubble.
    One webcam, separate HandLandmarker models, separate gesture states and rates.
    All original image, palette, and scoring assets are kept unchanged.
 */
+import * as Sound from './sounds.js?v=2033'; // V19.5: the whole synthesized sound pack lives in sounds.js
 const $ = id => document.getElementById(id);
 const world = $('world'), video = $('webcam'), canvas = $('gameCanvas'), ctx = canvas.getContext('2d');
 const colors = ['#79c3e3', '#f49aaa', '#d0b1ed', '#a5d99c'];
-const panels = ['permissionScreen','navigationScreen','storyScreen','profileScreen','memoryScreen','colorScreen','messageScreen','resultScreen'];
+const panels = ['permissionScreen','navigationScreen','storyScreen','profileScreen','memoryScreen','colorScreen','messageScreen','stageCard','mirrorScreen','resultScreen'];
+
+/* ---------- AGE LEVELS — tweak the numbers here ----------
+   A = age 1–4, B = age 5–7, C = age 8–10 (C is the original, hardest game).
+   bubbleSize   : multiplier on bubble radius (never below 1)
+   fallSpeed    : multiplier on falling speed
+   pinchReach   : multiplier on how far from a bubble a pinch still hits
+   reverseRatios: Stage 2 mix of special / own-color (forbidden) / other bubbles
+   duckBubbleSize, duckDrift, duckLife : rubber-duck bubbles: size, bobbing amount, and how long they stay (younger = longer)
+   shortText    : true = 1–2 short lines in message screens (level A only)
+   The giant bubble always needs 5 grows for every age. */
+const LEVELS={
+  A:{maxAge:4, bubbleSize:1.25,fallSpeed:.80,pinchReach:1.30,reverseRatios:{special:.30,forbidden:.25,other:.45},duckBubbleSize:1.25,duckDrift:.60,duckLife:1.25,shortText:true},
+  B:{maxAge:7, bubbleSize:1.12,fallSpeed:.90,pinchReach:1.15,reverseRatios:{special:.27,forbidden:.30,other:.43},duckBubbleSize:1.12,duckDrift:.80,duckLife:1.10,shortText:false},
+  C:{maxAge:10,bubbleSize:1.00,fallSpeed:1.0,pinchReach:1.00,reverseRatios:{special:.25,forbidden:.35,other:.40},duckBubbleSize:1.00,duckDrift:1.0,duckLife:1.00,shortText:false}
+};
+// Rubber-duck stage base numbers (level C values; levels scale them above).
+// V19.2: bubbles appear ON the water, rise in, bob in place and pop away by themselves.
+// lifeMin/lifeMax = seconds a bubble stays; fadeIn/fadeOut in seconds; bobY/driftX = small movement in px.
+const DUCK_STAGE={seconds:20,points:5,radiusMin:24,radiusMax:38,spawnEvery:.3,maxBubbles:22,startBubbles:14,
+  lifeMin:4,lifeMax:6,fadeIn:.4,fadeOut:.6,bobY:7,driftX:10};
+const MIRROR_SECONDS=40;
+// Mirror stage only: the pinch counts as released above this finger gap (other stages keep 0.91),
+// and a point that jumps farther than this share of the mirror width in one frame is ignored.
+const MIRROR_RELEASE_GAP=.80;
+const MIRROR_JUMP_FRACTION=.15;
+const PLAY_PHASES=['my','reverse','duck','giant'];
+const PLAY_UI_IDS=['pauseBtn','playBtn','restartBtn','backStageBtn','nextStageBtn','homeResetBtn','soundIconBtn']; // buttons the index finger may select during a stage
 const random = (a,b) => a + Math.random()*(b-a);
 const clamp = (n,a,b) => Math.min(b,Math.max(a,n));
 const dist = (a,b) => Math.hypot(a.x-b.x,a.y-b.y);
 let W=innerWidth,H=innerHeight,ratio=1,lastFrame=0;
-let stream=null,visionLib=null,soundContext=null,delayed=0;
+let stream=null,visionLib=null,delayed=0;
 const HISTORY_KEY='little-bubble-days-v11-best-scores';
 let virtualClick=false; // index-finger dwell or physical mouse triggers UI; pinch is reserved for game objects
 let gameVisualSeconds=0;
+// V19.9: the mouse works together with the hand in every stage. Nothing here turns hand tracking off.
+const mouse={x:0,y:0,seen:false,down:false,movedAt:0,pressAt:0,releaseAt:0,presses:0};
 
+Sound.init({enabled:()=>state.sound});
 const state = {
   phase:'permission', camera:false,loadingCamera:false,paused:false,preGameNavigation:true,name:'',age:7,
-  selectedColor:colors[0],score:0,total:0,scores:{my:0,reverse:0},correct:0,remaining:20,
+  selectedColor:colors[0],score:0,total:0,scores:{my:0,reverse:0,duck:0},correct:0,remaining:20,
+  duck:{x:0,y:0,face:1,bob:0},waterBubbles:[],waterSpawn:0,mirrorTime:MIRROR_SECONDS,mirrorPicture:null,
   soap:{x:0,y:0,active:0},
   balls:[],particles:[],spawnTime:0,lastPop:0,hoverBall:null,
   hand:{visible:false,x:0,y:0,target:{x:0,y:0},cover:{x:0,y:0},rawCenter:null,shape:null,seenAt:0,
@@ -28,7 +71,8 @@ const state = {
         thumb:{x:0,y:0},index:{x:0,y:0},thumbTarget:null,indexTarget:null,
         tipSeenAt:0},
   giantStep:0,giantArmed:false,giantLast:0,giantTime:30,demo:null,guideUntil:0,randomColor:false,
-  startedAnyStage:false,rewinding:false,
+  startedAnyStage:false,rewinding:false,mode:'hand', // V20: 'hand' (camera) or 'mouse' (no camera at all); chosen on the first screen
+
   speed:55,sensitivity:70,pastelTint:14,bubbleDensity:100,sound:true
 };
 
@@ -50,16 +94,17 @@ const sensors={
 let inputLockUntil=0;
 function lockInput(ms=220){
   inputLockUntil=performance.now()+ms;
-  handInput.pinchAt=0;handInput.releaseAt=0;
+  handInput.pinchAt=0;handInput.releaseAt=0;mouse.pressAt=0;mouse.releaseAt=0;
   navSensor.holdTarget=null;navSensor.holdSince=0;navSensor.holdProgress=0;
   // Keep clickAnchor through a screen transition: staying over the same spot
   // must not auto-click the next screen's button by accident.
 }
-function only(id){for(const name of panels)$(name).hidden = name!==id;lockInput();}
+function only(id){for(const name of panels)$(name).hidden = name!==id;lockInput();if(id&&!['stageCard','mirrorScreen','resultScreen'].includes(id))Sound.play('screenAppear')}
 function phase(name){state.phase=name;scene();lockInput();}
 function scene(){
-  const mapping={soap:'soap','soap-vanish':'soap',my:'my',reverse:'reverse',giant:'giant',burst:'giant',result:'giant'};
-  world.dataset.scene=mapping[state.phase]||'illustration';
+  // duck reuses the Stage 2 background layer (same Bubble Bath-2.png), mirror/result reuse the bath one.
+  const mapping={soap:'soap','soap-vanish':'soap',my:'my',reverse:'reverse',duck:'reverse',giant:'giant',burst:'giant',mirror:'giant',result:'giant'};
+  world.dataset.scene=mapping[state.phase==='stagecard'?state.cardKind:state.phase]||'illustration';
   $('homeResetBtn').hidden=!state.startedAnyStage;
 }
 function fit(){
@@ -69,40 +114,46 @@ function fit(){
 }
 new ResizeObserver(fit).observe(world);fit();
 function delay(ms,fn){const t=++delayed;setTimeout(()=>{if(t===delayed)fn();},ms)}
+function currentLevel(){const a=state.age;return a<=LEVELS.A.maxAge?LEVELS.A:a<=LEVELS.B.maxAge?LEVELS.B:LEVELS.C}
+// Level A gets the short version of a message; B and C keep the full text.
+function say(full,short){return currentLevel().shortText?short:full}
 
-function audioNote(freq=560,len=.11,volume=.027){
-  if(!state.sound)return;
-  try{
-    soundContext ||= new (window.AudioContext||window.webkitAudioContext)();
-    if(soundContext.state==='suspended')soundContext.resume();
-    const t=soundContext.currentTime,osc=soundContext.createOscillator(),vol=soundContext.createGain();
-    osc.type='sine';osc.frequency.setValueAtTime(freq,t);osc.frequency.exponentialRampToValueAtTime(Math.max(130,freq*.54),t+len);
-    vol.gain.setValueAtTime(.0001,t);vol.gain.exponentialRampToValueAtTime(volume,t+.012);
-    vol.gain.exponentialRampToValueAtTime(.0001,t+len);
-    osc.connect(vol).connect(soundContext.destination);osc.start(t);osc.stop(t+len+.02);
-  }catch(error){console.info('소리를 재생하지 못했어요.',error)}
-}
-const clickSounds = Array.from({length:5},()=>{
-  const sound=new Audio('./assets/button-bloop.wav');
-  sound.preload='auto';sound.volume=.85;
-  return sound;
-});
-let nextClickSound=0;
-function buttonBloop(force=false){
-  if(!force&&!state.sound)return;
-  const sound=clickSounds[nextClickSound++ % clickSounds.length];
-  try{
-    sound.pause();sound.currentTime=0;
-    const playback=sound.play();
-    if(playback?.catch)playback.catch(()=>audioNote(650,.20,.10));
-  }catch(error){audioNote(650,.20,.10)}
-}
+// V19.5: which sound each button makes (everything else gets the soft round click)
+const CLICK_SOUND={pauseBtn:'pause',playBtn:'resume',rankPrev:'pageTurn',rankNext:'pageTurn',mirrorUndo:'mirrorUndo',mirrorClear:'mirrorClear'};
 document.addEventListener('click',event=>{
   const button=event.target.closest('button');if(!button||button.disabled)return;
-  buttonBloop(button.id==='soundToggle'&&!state.sound);
+  if(button.id==='soundIconBtn')return; // the speaker icon has its own handler
+  Sound.start(); // a real click: start / wake the audio engine
+  Sound.startMusic(); // V19.9: any first click starts the music too, so the icon always shows the real state
+  const chip=button.classList.contains('color-chip')||button.classList.contains('extra-color');
+  Sound.play(CLICK_SOUND[button.id]||(chip?'chipSelect':'uiClick'),{force:button.id==='soundToggle'&&!state.sound});
   button.classList.remove('clicked');void button.offsetWidth;button.classList.add('clicked');
   setTimeout(()=>button.classList.remove('clicked'),190);
 },true);
+/* V19.9: speaker icon. The icon always shows the real state: ON only while the audio runs and is not muted. */
+const soundIconBtn=$('soundIconBtn');
+function syncSoundIcon(){
+  const on=Sound.isRunning()&&!Sound.isMuted(),value=on?'on':'off';
+  if(soundIconBtn.dataset.state===value)return;
+  soundIconBtn.dataset.state=value;soundIconBtn.setAttribute('aria-pressed',String(on));
+  soundIconBtn.setAttribute('aria-label',on?'소리 끄기':'소리 켜기');
+}
+soundIconBtn.addEventListener('click',()=>{
+  if(!Sound.isRunning()){Sound.setMuted(false);Sound.start();Sound.startMusic()} // first time: start the audio and the music
+  else Sound.setMuted(!Sound.isMuted());
+  syncSoundIcon();setTimeout(syncSoundIcon,120);setTimeout(syncSoundIcon,400);
+  if(!Sound.isMuted())Sound.play('uiClick');
+});
+setInterval(syncSoundIcon,250);syncSoundIcon();
+/* V19.4: boiling outlines. One tiny timer swaps which of the four filters the outlines use (~every 160 ms). */
+let boilStep=0;
+function boilTick(){
+  const root=document.documentElement;
+  if(!root.classList.contains('boiling'))root.classList.add('boiling');
+  if(!document.hidden){boilStep=(boilStep+1+Math.floor(Math.random()*3))%4;root.dataset.boil=String(boilStep)}
+  setTimeout(boilTick,150+Math.random()*30);
+}
+boilTick();
 let toastTimer;
 function toast(text){clearTimeout(toastTimer);const el=$('toast');el.textContent=text;el.classList.add('show');toastTimer=setTimeout(()=>el.classList.remove('show'),1700)}
 function fitSentences(){
@@ -120,9 +171,10 @@ function fitSentences(){
 }
 function refreshLayout(){requestAnimationFrame(()=>requestAnimationFrame(fitSentences))}
 // The messages can display the PINCH-only instruction or the giant-bubble example.
-function showMessage(title,lines,label,next,demo=null){
+function showMessage(title,lines,label,next,demo=null,extra=null){
   phase('message');$('messageTitle').textContent=title;
   $('messageBody').replaceChildren();
+  if(extra)$('messageBody').append(extra());
   for(const line of (Array.isArray(lines)?lines:[lines])){
     const p=document.createElement('p');p.className='sentence';p.textContent=line;$('messageBody').append(p);
   }
@@ -134,27 +186,44 @@ function showMessage(title,lines,label,next,demo=null){
   only('messageScreen');refreshLayout();
 }
 function setPlayVisible(show){$('playScreen').hidden=!show;if(!show)hideHUD()}
+// V19.9: a hint is a main line plus a very short mouse line under it
+function setHint(main,mouseLine){
+  const el=$('gameHint');el.replaceChildren(document.createTextNode(main));
+  if(mouseLine){const s=document.createElement('small');s.textContent=mouseLine;el.append(s)}
+}
 function hideHUD(){for(const id of ['scoreHud','timerHud','gameHint','activeControls','runHistory'])$(id).hidden=true;state.paused=false;$('pausedOverlay').hidden=true}
 function stageHUD(name){$('stageName').textContent=name;$('scoreValue').textContent=String(state.score);$('timeValue').textContent=String(Math.ceil(state.remaining));$('scoreHud').hidden=false;$('timerHud').hidden=false}
 
 /* ---------- PERSISTENT BEST SCORES (browser localStorage) ---------- */
+const MAX_RECORDS=10;
+// A record is one person: name (any case) + age together. Same name, other age = another person.
+function recordKey(name,age){return String(name||'').trim().toLocaleLowerCase()+'|'+(Number.isInteger(age)&&age>=1?age:'')}
+// Merge duplicates (keep the higher score), sort best first, keep only the best 10.
+function normalizeRecords(list){
+  const byKey=new Map();
+  for(const r of list){
+    const key=recordKey(r.name,r.age),have=byKey.get(key);
+    if(!have||r.score>have.score)byKey.set(key,{name:String(r.name).trim(),score:r.score,age:r.age});
+  }
+  return [...byKey.values()].sort((a,b)=>b.score-a.score||a.name.localeCompare(b.name)).slice(0,MAX_RECORDS);
+}
 function allRecords(){
   try{
     const data=JSON.parse(localStorage.getItem(HISTORY_KEY)||'[]');
-    return Array.isArray(data)?data.filter(r=>r&&typeof r.name==='string'&&Number.isFinite(r.score)):[];
+    return Array.isArray(data)?normalizeRecords(data.filter(r=>r&&typeof r.name==='string'&&Number.isFinite(r.score)&&Number.isInteger(r.age)&&r.age>=1)):[];
   }catch{return []}
 }
 function saveRecord(){
   if(!state.name.trim())return;
-  const records=allRecords(),key=state.name.trim().toLocaleLowerCase();
-  const match=records.find(r=>r.name.trim().toLocaleLowerCase()===key);
-  if(match){
-    if(state.total>match.score){match.score=state.total;match.name=state.name.trim()}
-  }else records.push({name:state.name.trim(),score:state.total});
-  records.sort((a,b)=>b.score-a.score||a.name.localeCompare(b.name));
-  try{localStorage.setItem(HISTORY_KEY,JSON.stringify(records))}catch(error){console.warn('기록을 저장하지 못했어요.',error)}
+  const records=allRecords();
+  records.push({name:state.name.trim(),score:state.total,age:state.age}); // same name + age updates its row (the higher score stays)
+  try{localStorage.setItem(HISTORY_KEY,JSON.stringify(normalizeRecords(records)))}catch(error){console.warn('기록을 저장하지 못했어요.',error)}
   showRecords();
 }
+// First load: tidy up old records (V19.8: records without an age are deleted; duplicates merged; best 10 kept).
+try{const raw=localStorage.getItem(HISTORY_KEY);if(raw){const tidy=JSON.stringify(allRecords());if(tidy!==raw)localStorage.setItem(HISTORY_KEY,tidy)}}catch{}
+// "7살 사라" — records saved before V19 have no age and show only the name.
+function recordLabel(entry){return Number.isInteger(entry.age)&&entry.age>=1?`${entry.age}살 ${entry.name}`:entry.name}
 function showRecords(){
   const list=$('recordEntries');list.replaceChildren();
   const records=allRecords().sort((a,b)=>b.score-a.score||a.name.localeCompare(b.name));
@@ -163,7 +232,7 @@ function showRecords(){
   }
   for(const [rank,entry] of records.slice(0,6).entries()){
     const line=document.createElement('div');line.className='record-entry';
-    const name=document.createElement('span');name.textContent=entry.name;name.title=entry.name;
+    const name=document.createElement('span');name.textContent=recordLabel(entry);name.title=recordLabel(entry);
     if(rank<3){const medal=document.createElement('span');medal.className='record-star '+['gold','silver','bronze'][rank];medal.textContent='★';medal.setAttribute('aria-label',`${rank+1}위`);line.append(medal);}
     const score=document.createElement('strong');score.textContent=String(entry.score);
     line.append(name,score);list.append(line);
@@ -179,7 +248,7 @@ function syncPlayControls(){
   $('pausedOverlay').hidden=!state.paused;
 }
 function pauseGame(){
-  if(!['my','reverse','giant'].includes(state.phase)||state.paused||state.rewinding)return;
+  if(!PLAY_PHASES.includes(state.phase)||state.paused||state.rewinding)return;
   state.paused=true;if(state.phase==='giant'){state.giantArmed=false;giantHint()}syncPlayControls();lockInput(180);
 }
 function playGame(){
@@ -187,13 +256,12 @@ function playGame(){
   state.paused=false;syncPlayControls();lockInput(600);
 }
 function restartStage(){
-  if(!['my','reverse','giant'].includes(state.phase)||state.rewinding)return;
+  if(!PLAY_PHASES.includes(state.phase)||state.rewinding)return;
   const current=state.phase;
   state.paused=false;
   state.particles=[];state.balls=[];
   lockInput(650);
-  if(current==='giant')startGiant();else startRound(current,{tutorial:false});
-  syncPlayControls();
+  enterStage(current,{tutorial:false}); // the stage card first, then the stage starts again
 }
 $('pauseBtn').addEventListener('click',pauseGame);
 $('playBtn').addEventListener('click',playGame);
@@ -221,7 +289,7 @@ function showBubbleTransition(message, after){
   lockInput(3500);
   syncPlayControls();
   $('pausedOverlay').hidden=true;
-  $('backTransition').hidden=false;
+  $('backTransition').hidden=false;Sound.play('transition');
   $('backTransitionMessage').textContent=message;
   populateBackTransition();
   delay(3000,()=>{
@@ -237,26 +305,40 @@ function showBubbleTransition(message, after){
 }
 function backStage(){
   const current=state.phase;
-  if(!['reverse','giant'].includes(current))return;
+  if(!['reverse','duck','giant'].includes(current))return;
   showBubbleTransition('이전 단계로 돌아가고 있어요...',()=>{
     state.particles=[];
-    state.balls=[];
+    state.balls=[];state.waterBubbles=[];
     if(current==='reverse'){
-      state.scores.my=0;state.scores.reverse=0;state.total=0;
-      startRound('my',{tutorial:false});
-    }else{
-      state.scores.reverse=0;state.total=state.scores.my;
-      startRound('reverse',{tutorial:false});
+      state.scores.my=0;state.scores.reverse=0;state.scores.duck=0;state.total=0;
+      enterStage('my',{tutorial:false});
+    }else if(current==='duck'){
+      state.scores.reverse=0;state.scores.duck=0;state.total=state.scores.my;
+      enterStage('reverse',{tutorial:false});
+    }else{ // giant → back to the duck stage
+      state.scores.duck=0;state.total=state.scores.my+state.scores.reverse;
+      enterStage('duck');
     }
   });
 }
 $('backStageBtn').addEventListener('click',backStage);
+// V19.9: "다음 단계" = the stage's time just ran out. The score so far is kept.
+function nextStage(){
+  const mode=state.phase;
+  if(!PLAY_PHASES.includes(mode)||state.paused||state.rewinding)return;
+  lockInput(400);
+  if(mode==='my'||mode==='reverse'){finishGestureGuide();endRound(mode)}
+  else if(mode==='duck')endDuck();
+  else{state.giantArmed=false;burstGiant()} // giant: burst, saveRecord, then the mirror
+}
+$('nextStageBtn').addEventListener('click',nextStage);
 
 // "집으로 들어가기" returns to the finger-selection tutorial WITHOUT reloading
 // the page or requesting the camera permission again. MediaPipe/webcam stay on.
 function resetToNavigationGuide(){
   ++delayed; // cancel any older delayed stage/message actions
-  state.particles=[];state.balls=[];state.scores={my:0,reverse:0};
+  state.particles=[];state.balls=[];state.waterBubbles=[];state.scores={my:0,reverse:0,duck:0};
+  clearMirrorPicture();
   state.total=0;state.score=0;state.remaining=20;state.correct=0;
   state.giantStep=0;state.giantArmed=false;state.giantTime=30;
   state.guideUntil=0;state.demo=null;state.hoverBall=null;
@@ -275,7 +357,8 @@ function resetToNavigationGuide(){
 }
 function replayFromSoap(){
   ++delayed;
-  state.particles=[];state.balls=[];state.scores={my:0,reverse:0};
+  state.particles=[];state.balls=[];state.waterBubbles=[];state.scores={my:0,reverse:0,duck:0};
+  clearMirrorPicture();
   state.score=0;state.total=0;state.correct=0;state.giantStep=0;
   state.guideUntil=0;state.startedAnyStage=false;
   $('gestureGuide').hidden=true;
@@ -327,7 +410,6 @@ async function loadModel(){
   await ensureSensor('gameplay');
   return true;
 }
-loadModel().catch(error=>console.warn('손 인식 준비를 다시 시도합니다.',error));
 async function rebuildOnCPU(kind){
   const s=sensors[kind];
   if(s.rebuilding||s.delegate==='CPU')return;
@@ -342,35 +424,55 @@ async function rebuildOnCPU(kind){
 // Camera permission always requires the physical initial click; then index-only UI navigation begins.
 $('allowCamera').addEventListener('click',startCamera);
 function goStory(){phase('story');only('storyScreen');refreshLayout()}
+function renderNavGuide(){ // the guide matches the chosen way to play
+  const m=state.mode==='mouse';
+  $('navTitle').textContent=m?'마우스로 눌러요':'검지로 버튼을 골라요';
+  $('navLine1').textContent=m?'버튼을 마우스로 눌러요.':'버튼 위에서 잠깐 기다려요.';
+  $('navLine2').textContent=m?'비눗방울도 눌러서 터뜨려요.':'비눗방울은 엄지와 검지로 터뜨려요.';
+  $('navLine3').hidden=m;
+}
 function goNavigationGuide(){
-  phase('navigation');only('navigationScreen');refreshLayout();
+  renderNavGuide();phase('navigation');only('navigationScreen');refreshLayout();
 }
 $('navGuideContinue').addEventListener('click',goStory);
 async function startCamera(){
+  Sound.start(); // this click is a user gesture: the one AudioContext starts here
+  Sound.startMusic(); // V19.7: background music, starts once and keeps going
   if(state.camera){goNavigationGuide();return}
   if(state.loadingCamera)return;
-  state.loadingCamera=true;$('allowCamera').disabled=true;
-  $('allowCamera').textContent='카메라를 연결하고 있어요...';$('cameraWarning').hidden=true;
+  state.loadingCamera=true;$('allowCamera').disabled=true;$('playMouse').disabled=true;
+  $('allowCamera').textContent='카메라를 연결하고 있어요...';$('cameraWarning').hidden=true;$('playMouse').classList.remove('offer');
   let step='camera';
+  const modelReady=loadModel();modelReady.catch(()=>{}); // the hand models load only in hand mode, while the camera starts
   try{
     if(!navigator.mediaDevices?.getUserMedia)throw new Error('보안 연결(HTTPS 또는 localhost)에서 열어 주세요.');
     stream=await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:'user',width:{ideal:1280},height:{ideal:720},frameRate:{ideal:30}}});
     video.srcObject=stream;await video.play();
     step='model';$('allowCamera').textContent='손 인식을 준비하고 있어요...';
-    await loadModel();
-    state.camera=true;video.classList.add('on');
+    await modelReady;
+    state.mode='hand';state.camera=true;video.classList.add('on');
     goNavigationGuide();
   }catch(error){
     console.error(error);
     $('cameraWarning').hidden=false;
     $('cameraWarning').textContent=step==='model'
-      ?'손 인식을 불러오지 못했어요. 인터넷 연결을 확인하고 다시 눌러 주세요.'
-      :error?.name==='NotAllowedError'?'카메라 권한이 꺼져 있어요. 주소창의 카메라 아이콘에서 허용해 주세요.'
-      :'카메라 연결에 실패했어요. 권한과 인터넷 연결을 확인해 주세요.';
+      ?'손 인식을 불러오지 못했어요. 마우스로 놀 수 있어요.'
+      :error?.name==='NotAllowedError'?'카메라가 꺼져 있어요. 마우스로 놀 수 있어요.'
+      :'카메라를 쓸 수 없어요. 마우스로 놀 수 있어요.';
+    $('playMouse').classList.add('offer'); // the mouse button is offered right here
     stream?.getTracks().forEach(track=>track.stop());stream=null;video.srcObject=null;
     refreshLayout();
-  }finally{state.loadingCamera=false;$('allowCamera').disabled=false;if(!state.camera)$('allowCamera').textContent='카메라 허용하기'}
+  }finally{state.loadingCamera=false;$('allowCamera').disabled=false;$('playMouse').disabled=false;if(!state.camera)$('allowCamera').textContent='손으로 놀기'}
 }
+// V20: mouse mode = no camera request, no hand models, no hand markers. The choice stays until the page is reloaded.
+function startMouseMode(){
+  Sound.start();Sound.startMusic();
+  if(state.loadingCamera)return;
+  state.mode='mouse';state.camera=false;
+  $('cameraWarning').hidden=true;
+  goNavigationGuide();
+}
+$('playMouse').addEventListener('click',startMouseMode);
 $('storyStart').addEventListener('click',()=>{phase('profile');only('profileScreen');refreshLayout()});
 $('playerAge').addEventListener('input',e=>e.target.value=e.target.value.replace(/[^0-9]/g,'').slice(0,2));
 $('profileForm').addEventListener('submit',e=>{
@@ -410,6 +512,7 @@ function moveSoapWithHand(pt,dt){
   moveSoap(x,y);
   const moved=dist(last,state.soap);
   if(moved>2.7){
+    if(Math.random()<dt*clamp(.9+moved/dt/360,.9,2.4))Sound.play('foamPop'); // now and then a tiny foam pop, only while the soap moves
     $('soapMeter').hidden=false;tinyFoam(x,y,4);state.soap.active=Math.min(3,state.soap.active+dt);
   }else state.soap.active=Math.max(0,state.soap.active-dt*.08);
   const percentage=clamp(state.soap.active/3*100,0,100);
@@ -418,7 +521,7 @@ function moveSoapWithHand(pt,dt){
 }
 function finishSoap(){
   if(state.phase!=='soap')return;
-  phase('soap-vanish');$('soapMeter').hidden=true;$('soap').classList.add('vanish');audioNote(590,.22);
+  phase('soap-vanish');$('soapMeter').hidden=true;$('soap').classList.add('vanish');Sound.play('soapVanish');
   delay(950,()=>{$('soap').hidden=true;phase('color');only('colorScreen');drawPreview();refreshLayout()});
 }
 
@@ -480,35 +583,64 @@ $('randomColorButton').addEventListener('click',()=>{
   $('extraColors').hidden=true;
   drawPreview();
 });
+/* ---------- STORYBOOK STAGE CARD (V19.4): ~2 s picture-book page before each stage starts ---------- */
+const STAGE_CARDS={
+  my:['첫 번째 이야기','내 비눗방울'],
+  reverse:['두 번째 이야기','반대로 놀이'],
+  duck:['세 번째 이야기','고무 오리와 목욕'],
+  giant:['네 번째 이야기','커다란 비눗방울'],
+  mirror:['마지막 이야기','김 서린 거울']
+};
+function enterStage(kind,opts){
+  const start={my:()=>startRound('my',opts),reverse:()=>startRound('reverse',opts),duck:startDuck,giant:startGiant,mirror:startMirror}[kind];
+  const [top,title]=STAGE_CARDS[kind];
+  setPlayVisible(false);state.paused=false;state.balls=[];state.particles=[];state.waterBubbles=[];
+  state.cardKind=kind;phase('stagecard');only('stageCard');
+  Sound.play('stageCard');lockInput(2500); // all inputs are locked; the stage timer starts only after the card
+  $('stageCardTop').textContent=top;$('stageCardTitle').textContent=title;
+  const layer=$('stageCard');layer.classList.remove('show');void layer.offsetWidth;layer.classList.add('show'); // soft fade in
+  setTimeout(()=>layer.classList.remove('show'),1600);
+  delay(2000,()=>{layer.classList.remove('show');start()});
+}
+let lastTickSecond=null;
+function tickWatch(seconds){ // soft tick in the last 3 seconds of a stage
+  const c=Math.ceil(seconds);
+  if(c!==lastTickSecond){lastTickSecond=c;if(c>=1&&c<=3)Sound.play('tick')}
+}
+// V20: hand texts stay as they are; mouse mode gets its own short lines
+const handOr=(handLines,mouseLines)=>state.mode==='mouse'?mouseLines:handLines;
 function showStartPrompt(){
-  showMessage('내 비눗방울 놀이',[
-    `이제 ${playerLabel()}! 네 비눗방울을 터뜨리고 점수를 모아 봐요!`,
-    '비눗방울 위에서 엄지와 검지를 붙여 터뜨려 보세요!'
-  ],'놀이 시작하기',()=>startRound('my'),'pinch');
+  showMessage('내 비눗방울 놀이',say([
+    `이제 ${playerLabel()}의 비눗방울이에요.`,
+    ...handOr(['엄지와 검지를 붙여 터뜨려요.','마우스로 눌러도 돼요.'],['마우스로 눌러 터뜨려요.'])
+  ],[
+    ...handOr(['엄지와 검지를 붙여 터뜨려요.','마우스로 눌러도 돼요.'],['마우스로 눌러 터뜨려요.'])
+  ]),'놀이 시작하기',()=>enterStage('my'),'pinch');
 }
 $('chooseColor').addEventListener('click',()=>{
   if(state.randomColor){
     const choice=RANDOM_PALETTE[Math.floor(Math.random()*RANDOM_PALETTE.length)];
     state.selectedColor=choice;
-    showMessage('랜덤 색깔이 나왔어요!',[
-      `${playerLabel()}의 비눗방울은 이 색깔이에요!`,
-      '이제 이 색깔의 비눗방울을 터뜨려 보세요!'
-    ],'확인하고 시작하기',showStartPrompt,'random-reveal');
+    showMessage('랜덤 색깔이 나왔어요!',say([
+      '내 비눗방울은 이 색깔이에요.',
+      '한번 터뜨려 볼까요?'
+    ],[
+      '이 색깔이 내 비눗방울이에요.'
+    ]),'확인하고 시작하기',showStartPrompt,'random-reveal');
   }else showStartPrompt();
 });
 drawPreview();
 
 /* ---------- ROUNDS: unlimited scores until 20-second timeout. ---------- */
-const REVERSE_RATIOS={special:.25,forbidden:.35,other:.40};
 function chooseSpecialShape(){
   const n=Math.random();
   return n<.50?'star':n<.80?'heart':'bunny'; // star 50%, heart 30%, bunny 20%
 }
 function spawnBubble(){
   if(state.balls.length>=95)return;
-  const my=state.phase==='my',roll=Math.random();
+  const my=state.phase==='my',roll=Math.random(),L=currentLevel(),ratios=L.reverseRatios;
   const kind=my?(roll<.80?'target':'other')
-    :(roll<REVERSE_RATIOS.special?'special':roll<REVERSE_RATIOS.special+REVERSE_RATIOS.forbidden?'forbidden':'other');
+    :(roll<ratios.special?'special':roll<ratios.special+ratios.forbidden?'forbidden':'other');
   let color=state.selectedColor;
   if(kind==='special')color='#a6d7ed';
   if(kind==='other'){
@@ -517,14 +649,18 @@ function spawnBubble(){
   }
   const shape=kind==='special'?chooseSpecialShape():null;
   const sizeMultiplier=kind==='special'?random(1.10,1.23):1;
-  const r=random(36,58)*sizeMultiplier,x=random(r+7,Math.max(r+8,W-r-8));
+  const r=random(36,58)*sizeMultiplier*L.bubbleSize,x=random(r+7,Math.max(r+8,W-r-8));
   const baseSpeed=random(82,128)*(.71+state.speed/95);
   // Stage 2 remains at 0.75x stage 1 (the previously approved slowed reverse stage).
-  const speed=baseSpeed*(my?1:.75);
+  const speed=baseSpeed*(my?1:.75)*L.fallSpeed;
   state.balls.push({x,baseX:x,y:-r-random(0,90),r,age:0,seed:random(0,7),speed,kind,color,shape,settled:false});
 }
 function beginGestureGuide(){
-  const guide=$('gestureGuide');
+  const guide=$('gestureGuide'),m=state.mode==='mouse';
+  $('guideTitle').textContent=m?'마우스로 터뜨려요!':'엄지와 검지로 터뜨려요!';
+  $('guideWay').textContent=m?'비눗방울을 눌러 주세요!':'엄지와 검지를 붙여 주세요!';
+  $('guideFooter').textContent=m?'비눗방울 위를 마우스로 누르면 터져요.':'비눗방울 위에서 엄지와 검지를 붙이면 터져요.';
+  $('guideMouse').hidden=m;
   state.guideUntil=3500; // ONLY the 3.5s on-screen explanation; gameplay timer waits.
   guide.hidden=false;
   $('guideProgress').style.width='0%';
@@ -551,9 +687,9 @@ function startRound(mode,{tutorial=true}={}){
     if(b){b.y=random(-b.r,H*.39);b.age=random(0,3)}
   }
   $('activeControls').hidden=false;$('runHistory').hidden=false;showRecords();state.paused=false;syncPlayControls();$('gameHint').hidden=false;only('');
-  $('gameHint').textContent=mode==='my'
-    ?'엄지와 검지를 붙여 비눗방울을 터뜨려요!'
-    :'특별한 모양 +10점 · 내 색 -10점 · 다른 색 0점';
+  setHint(mode==='my'
+    ?(state.mode==='mouse'?'비눗방울을 마우스로 눌러 터뜨려요!':'엄지와 검지를 붙여 비눗방울을 터뜨려요!')
+    :'특별한 모양 +10점 · 내 색 -10점 · 다른 색 0점',state.mode==='mouse'?'':'마우스로 눌러도 돼요');
   stageHUD(mode==='my'?'내 비눗방울':'반대로 놀이');
   if(mode==='my'&&tutorial)beginGestureGuide();
 }
@@ -599,11 +735,15 @@ function bubbleShower(x,y,n=24,fullScreen=false){
 function bubbleUnderHand(){
   const h=state.hand;
   if(!h.visible||!h.pinchPoint)return null;
-  const at=h.pinchPoint;
+  return bubbleNear(h.pinchPoint);
+}
+// The same hit rule for a pinch point and for a mouse click.
+function bubbleNear(at){
   let nearest=null,best=Infinity;
+  const reachScale=currentLevel().pinchReach;
   for(const bubble of state.balls){
     const d=dist(at,bubble);
-    const reach=bubble.r*1.15+10+state.sensitivity*.10;
+    const reach=(bubble.r*1.15+10+state.sensitivity*.10)*reachScale;
     if(d<reach&&d<best){nearest=bubble;best=d}
   }
   return nearest;
@@ -618,35 +758,202 @@ function popBall(b,now){
   }else if(b.kind==='special')points=10;
   else if(b.kind==='forbidden')points=-10;
   state.score=Math.max(0,state.score+points);$('scoreValue').textContent=String(state.score);
-  tinyExplosion(b.x,b.y,23);audioNote(points>=0?720:270,.09);
+  tinyExplosion(b.x,b.y,23);Sound.play(points<0?'popBad':b.kind==='special'?'popSpecial':'pop');
   if(points>0)toast(`+${points}점!`);else if(points<0)toast(`${points}점`);
   else toast('특별한 모양의 비눗방울을 찾아 주세요.');
   return true;
 }
 function endRound(mode){
   if(state.phase!==mode)return;
-  state.scores[mode]=state.score;state.total=state.scores.my+state.scores.reverse;
-  phase('between');state.balls=[];hideHUD();
-  if(mode==='my')showMessage('이제 모든 게 반대예요!',[
-    `잘했어요, ${playerLabel()}!`,
-    '이번에는 네 색깔 비눗방울을 터뜨리면 안 돼요.',
-    '네 색깔을 터뜨리면 10점을 잃어요.',
-    '다른 색 비눗방울은 점수가 변하지 않아요.',
-    '별, 하트, 토끼 모양의 특별한 비눗방울은 10점을 얻어요!'
-  ],'다음 단계',()=>startRound('reverse'),null);
-  else showMessage('마지막 단계로 가 볼까요?',[
-    `이건 ${playerLabel()}가 터뜨릴 가장 큰 비눗방울이에요.`,
-    '엄지와 검지를 붙였다가 쫙 벌리면 비눗방울이 커져요.',
-    '다섯 번 키우면 펑 터져요!'
-  ],'큰 비눗방울 만나기',startGiant,'spread');
+  state.scores[mode]=state.score;state.total=sumTotal();
+  phase('between');state.balls=[];hideHUD();Sound.play('stageEnd');
+  if(mode==='my')showMessage('이제 모든 게 반대예요',say([
+    '내 색깔은 터뜨리면 안 돼요.'
+  ],[
+    '내 색깔은 안 터뜨려요.'
+  ]),'다음 단계',()=>enterStage('reverse'),null,stage2Legend);
+  else showDuckIntro();
+}
+function sumTotal(){return state.scores.my+state.scores.reverse+state.scores.duck}
+// Small picture legend for Stage 2: special shape +10, my colour -10, another colour 0.
+function stage2Legend(){
+  const box=document.createElement('div');box.className='bubble-legend';
+  const other=colors.find(c=>c.toLowerCase()!==state.selectedColor.toLowerCase())||colors[1];
+  for(const [kind,label] of [['special','+10'],['own','-10'],['other','0']]){
+    const item=document.createElement('div');item.className='legend-item';
+    const cv=document.createElement('canvas');cv.width=cv.height=84;cv.setAttribute('aria-hidden','true');
+    const g=cv.getContext('2d');
+    if(kind==='special')drawSpecialBubble({x:42,y:42,r:30,shape:'star'},g);
+    else drawBubble({x:42,y:42,r:33,color:kind==='own'?state.selectedColor:other,kind:'target'},g);
+    const text=document.createElement('b');text.textContent=label;
+    item.append(cv,text);box.append(item);
+  }
+  return box;
+}
+function showDuckIntro(){
+  showMessage('고무 오리가 놀러 왔어요',say([
+    ...handOr(['손바닥을 움직이면 오리가 따라와요.'],['마우스를 움직이면 오리가 따라와요.']),
+    '비눗방울에 닿으면 5점이에요.',
+    ...handOr(['마우스를 움직여도 돼요.'],[])
+  ],[
+    ...handOr(['오리가 손바닥을 따라와요.','마우스를 움직여도 돼요.'],['오리가 마우스를 따라와요.'])
+  ]),'오리 만나기',()=>enterStage('duck'),'duck');
+}
+function showGiantIntro(){
+  showMessage('마지막 단계로 가 볼까요?',say([
+    ...handOr(['엄지와 검지를 붙였다 벌려요.'],['마우스를 눌렀다 떼요.']),
+    '다섯 번 키우면 펑 터져요.',
+    ...handOr(['마우스는 눌렀다 떼요.'],[])
+  ],[
+    ...handOr(['붙였다가 쫙 벌려 봐요.','마우스는 눌렀다 떼요.'],['눌렀다가 떼 봐요.'])
+  ]),'큰 비눗방울 만나기',()=>enterStage('giant'),'spread');
+}
+
+/* ---------- RUBBER DUCK: palm-follow stage, small bubbles drift on the water ---------- */
+const duckArt=new Image();let duckArtReady=false;
+// Drop an image at assets/duck.png and it replaces the crayon-drawn duck automatically.
+duckArt.addEventListener('load',()=>{duckArtReady=duckArt.naturalWidth>0});
+// (V20.1: not loaded while the file does not exist, so the console stays free of 404 errors. Uncomment when assets/duck.png is added.)
+// duckArt.src='./assets/duck.png';
+function waterBand(){return{top:H*.78,bottom:H*.92}}
+function duckSize(){return clamp(Math.min(W,H)*.07,32,64)}
+// A water bubble: appears at a free spot on the water band, rises in, bobs in place, pops away on its own.
+function lookWaterBubble(b){
+  const L=currentLevel(),D=DUCK_STAGE;
+  const fadeIn=clamp(b.age/D.fadeIn,0,1),e=fadeIn*fadeIn*(3-2*fadeIn);
+  const out=clamp((b.life-b.age)/D.fadeOut,0,1);
+  b.scale=e*(1+.15*(1-out));              // grows a little as it pops away
+  b.alpha=e*out;
+  b.x=b.baseX+Math.sin(b.age*.7+b.seed)*D.driftX*L.duckDrift;
+  b.y=b.baseY+Math.sin(b.age*1.3+b.seed)*D.bobY*(.6+.4*L.duckDrift)+(1-e)*b.r*.7;
+}
+function spawnWaterBubble(){
+  if(state.waterBubbles.length>=DUCK_STAGE.maxBubbles)return false;
+  const L=currentLevel(),band=waterBand(),S=duckSize(),duck=state.duck;
+  for(let tries=0;tries<14;tries++){
+    const r=random(DUCK_STAGE.radiusMin,DUCK_STAGE.radiusMax)*L.duckBubbleSize;
+    const at={x:random(r+14,W-r-14),y:random(band.top,band.bottom)};
+    if(dist(at,duck)<S*1.2+r*.6)continue; // never on top of the duck
+    if(state.waterBubbles.some(o=>dist(at,{x:o.baseX,y:o.baseY})<(r+o.r)*.85))continue; // not too close to each other
+    const b={baseX:at.x,baseY:at.y,x:at.x,y:at.y,r,age:0,seed:random(0,7),
+      life:random(DUCK_STAGE.lifeMin,DUCK_STAGE.lifeMax)*L.duckLife,
+      color:colors[Math.floor(Math.random()*colors.length)],kind:'target'};
+    lookWaterBubble(b);state.waterBubbles.push(b);return b;
+  }
+  return false;
+}
+function startDuck(){
+  state.startedAnyStage=true;
+  setPlayVisible(true);phase('duck');state.score=0;state.remaining=DUCK_STAGE.seconds;
+  state.balls=[];state.particles=[];state.waterBubbles=[];state.waterSpawn=.4;
+  state.guideUntil=0;$('gestureGuide').hidden=true;
+  const band=waterBand();
+  state.duck={x:W*.5,y:(band.top+band.bottom)/2,face:1,bob:0};
+  for(let i=0;i<DUCK_STAGE.startBubbles;i++){
+    const b=spawnWaterBubble();if(b){b.age=random(0,b.life*.55);lookWaterBubble(b)} // start already mixed in age
+  }
+  $('activeControls').hidden=false;$('runHistory').hidden=false;showRecords();state.paused=false;syncPlayControls();
+  $('gameHint').hidden=false;only('');
+  setHint(state.mode==='mouse'?say('마우스를 움직여 오리와 함께 비눗방울을 모아요.','마우스로 오리를 움직여요.'):say('손바닥을 움직여 오리와 함께 비눗방울을 모아요.','손바닥으로 오리를 움직여요.'),state.mode==='mouse'?'':'마우스를 움직여도 돼요');
+  stageHUD('고무 오리');
+}
+function updateDuck(dt,guideDt){
+  const h=state.hand,d=state.duck,band=waterBand(),S=duckSize();
+  state.remaining=Math.max(0,state.remaining-guideDt);$('timeValue').textContent=String(Math.ceil(state.remaining));tickWatch(state.remaining);
+  // The duck follows the smoothed center of the palm (same easing as the soap).
+  const useMouse=mouseLeads();
+  if(useMouse||h.visible){
+    const target=useMouse?{x:mouse.x,y:clamp(mouse.y,band.top,band.bottom)}:{x:h.x,y:band.top+clamp(h.y/H,0,1)*(band.bottom-band.top)};
+    const alpha=clamp(dt*15,.18,.55);
+    const nx=d.x+(target.x-d.x)*alpha,ny=d.y+(target.y-d.y)*alpha;
+    if(Math.abs(nx-d.x)>.6)d.face=nx>d.x?1:-1;
+    const before={x:d.x,y:d.y};
+    d.x=clamp(nx,S,W-S);d.y=clamp(ny,band.top,band.bottom);
+    const speed=dist(before,d)/Math.max(dt,.001);
+    if(speed>25)Sound.loop('duckPaddle',clamp(speed/320,0,1)); // soft paddling only while the duck moves
+  }
+  state.squeakIn=(state.squeakIn??random(5,10))-guideDt;
+  if(state.squeakIn<=0){Sound.play('duckSqueak');state.squeakIn=random(8,15)}
+  d.bob+=dt;
+  state.waterSpawn-=dt;
+  if(state.waterSpawn<=0){spawnWaterBubble();state.waterSpawn=DUCK_STAGE.spawnEvery+random(-.05,.15)}
+  for(let i=state.waterBubbles.length-1;i>=0;i--){
+    const b=state.waterBubbles[i];
+    b.age+=dt;
+    if(b.age>=b.life){tinyFoam(b.x,b.y,5,true);Sound.play('duckFade');state.waterBubbles.splice(i,1);continue} // popped away by itself
+    lookWaterBubble(b);
+    if(b.scale>.55&&dist({x:d.x,y:d.y-S*.2},b)<S*.9+b.r*b.scale*.8){
+      state.waterBubbles.splice(i,1);
+      state.score+=DUCK_STAGE.points;$('scoreValue').textContent=String(state.score);
+      tinyExplosion(b.x,b.y,11);Sound.play('duckCollect');
+    }
+  }
+  if(state.remaining<=0)endDuck();
+}
+function endDuck(){
+  if(state.phase!=='duck')return;
+  state.scores.duck=state.score;state.total=sumTotal();
+  phase('between');state.waterBubbles=[];hideHUD();Sound.play('stageEnd');
+  showGiantIntro();
+}
+
+/* Hand-drawn look: slightly wobbly closed shapes, flat fills, a faint second pencil pass. */
+function blobPath(g,cx,cy,rx,ry,seed,wob=.05,n=20){
+  const pts=[];
+  for(let i=0;i<n;i++){
+    const a=i/n*Math.PI*2,k=1+wob*(Math.sin(a*3+seed)*.65+Math.sin(a*5+seed*1.7)*.35);
+    pts.push({x:cx+Math.cos(a)*rx*k,y:cy+Math.sin(a)*ry*k});
+  }
+  const mid=(p,q)=>({x:(p.x+q.x)/2,y:(p.y+q.y)/2});
+  const s=mid(pts[n-1],pts[0]);g.beginPath();g.moveTo(s.x,s.y);
+  for(let i=0;i<n;i++){const q=mid(pts[i],pts[(i+1)%n]);g.quadraticCurveTo(pts[i].x,pts[i].y,q.x,q.y)}
+  g.closePath();
+}
+function pencilBlob(g,cx,cy,rx,ry,seed,fill,lw=2.6){
+  blobPath(g,cx,cy,rx,ry,seed);g.fillStyle=fill;g.fill();
+  g.strokeStyle='#2b2828';g.lineWidth=lw;g.lineJoin='round';g.stroke();
+  blobPath(g,cx+.9,cy-.7,rx*1.01,ry*.99,seed+2.3,.07);
+  g.globalAlpha=.4;g.lineWidth=lw*.5;g.stroke();g.globalAlpha=1;
+}
+function pencilLine(g,x1,y1,x2,y2,bend,color,lw){
+  g.strokeStyle=color;g.lineWidth=lw;g.lineCap='round';
+  g.beginPath();g.moveTo(x1,y1);g.quadraticCurveTo((x1+x2)/2,(y1+y2)/2+bend,x2,y2);g.stroke();
+}
+// S = half width of the duck body in pixels. If assets/duck.png exists it is used instead.
+function drawDuck(g,x,y,S,face,bob){
+  const sway=Math.sin(bob*2.2);
+  g.save();g.translate(x,y);
+  // two pencil ripples on the water (not flipped)
+  pencilLine(g,-S*1.05,S*.62,-S*.2,S*.7,3,'#6fa6cc',2);
+  pencilLine(g,S*.1,S*.72,S*1.0,S*.6,-3,'#6fa6cc',2);
+  g.translate(0,sway*S*.04);g.rotate(sway*.04);
+  if(duckArtReady){
+    const w=S*2.6,h=w*duckArt.naturalHeight/duckArt.naturalWidth;
+    g.scale(face,1);g.drawImage(duckArt,-w/2,-h*.62,w,h);
+  }else{
+    g.scale(face,1);
+    pencilBlob(g,-S*.98,-S*.18,S*.3,S*.2,1.1,'#f6d870',2.2);       // tail
+    pencilBlob(g,0,0,S,S*.68,.4,'#f8dc7a');                          // body
+    pencilBlob(g,-S*.12,S*.05,S*.46,S*.28,2.2,'#f1cd5e',2);          // wing
+    pencilBlob(g,S*.62,-S*.74,S*.5,S*.47,3.1,'#f8dc7a');             // head
+    pencilBlob(g,S*1.06,-S*.64,S*.33,S*.15,4.2,'#f2a35c',2.2);       // beak
+    blobPath(g,S*.7,-S*.56,S*.1,S*.07,5,.05,10);g.fillStyle='#f6b9a6';g.fill(); // cheek
+    blobPath(g,S*.75,-S*.86,S*.065,S*.075,6,.08,10);g.fillStyle='#2b2828';g.fill(); // eye
+  }
+  g.restore();
 }
 
 /* ---------- GIANT: five thumb-index pinch → finger spread cycles ---------- */
 function giantRadius(){return Math.min(W,H)*(.082+state.giantStep*.074)}
 function giantHint(){
-  $('gameHint').textContent=state.giantArmed
+  if(state.mode==='mouse'){
+    setHint(state.giantArmed?`좋아요! 이제 마우스 버튼을 떼 주세요! (${state.giantStep} / 5)`:`마우스 버튼을 눌렀다 떼 주세요! (${state.giantStep} / 5)`);
+    return;
+  }
+  setHint(state.giantArmed
     ?`좋아요! 이제 손가락을 쫙 벌려 주세요! (${state.giantStep} / 5)`
-    :`엄지와 검지를 붙였다가 쫙 벌려 주세요! (${state.giantStep} / 5)`;
+    :`엄지와 검지를 붙였다가 쫙 벌려 주세요! (${state.giantStep} / 5)`,
+    state.giantArmed&&state.giantArmedBy==='mouse'?'이제 마우스 버튼을 떼요':'마우스는 눌렀다 떼요');
 }
 function startGiant(){setPlayVisible(true);phase('giant');only('');state.balls=[];state.particles=[];state.giantStep=0;state.giantArmed=false;state.giantLast=0;state.giantTime=30;
   $('activeControls').hidden=false;$('runHistory').hidden=false;showRecords();state.paused=false;syncPlayControls();$('scoreHud').hidden=true;$('timerHud').hidden=false;$('timeValue').textContent='30';
@@ -654,7 +961,7 @@ function startGiant(){setPlayVisible(true);phase('giant');only('');state.balls=[
 }
 function growGiant(now){
   if(state.phase!=='giant'||now-state.giantLast<300)return;
-  state.giantLast=now;state.giantStep++;audioNote(410+state.giantStep*95,.13,.04);
+  state.giantLast=now;state.giantStep++;Sound.play('giantGrow',{step:state.giantStep});Sound.play('splash',{n:4,spread:.2});
   bubbleShower(W*.5,H*.43,Math.round(16+state.giantStep*5));
   giantHint();
   if(state.giantStep>=5)burstGiant();
@@ -662,43 +969,257 @@ function growGiant(now){
 function burstGiant(){
   phase('burst');state.giantArmed=false;$('activeControls').hidden=true;$('gameHint').hidden=true;$('timerHud').hidden=true;
   bubbleShower(W*.5,H*.43,380,true); // ONLY bubbles, fill the entire screen
-  audioNote(870,.33,.06);
+  Sound.play('giantBurst');
   saveRecord();
-  delay(1700,showFinalResults);
+  delay(1700,showMirrorIntro);
 }
-function showFinalResults(){
-  phase('result');setPlayVisible(false);only('resultScreen');
-  $('finalPlayer').textContent='오늘의 기록';
-  $('finalTotalScore').textContent=String(state.total);
-  const records=allRecords().sort((a,b)=>b.score-a.score||a.name.localeCompare(b.name));
-  const currentKey=state.name.trim().toLocaleLowerCase();
-  const rank=records.findIndex(r=>r.name.trim().toLocaleLowerCase()===currentKey);
-  const rankLabel=$('finalRank');
-  rankLabel.textContent=rank>=0?`현재 최고 기록 순위: ${rank+1}위`:'현재 순위를 불러올 수 없어요.';
+
+/* ---------- STEAMY MIRROR: pinch-and-move wipes the fog away ---------- */
+const mirrorGlass=$('mirrorGlass'),mirrorSteam=$('mirrorSteam');
+let mirrorLast=null;
+const mirrorScale=()=>mirrorSteam.width/640; // paint sizes below were designed on a 640x480 mirror
+function paintMirrorGlass(){
+  const g=mirrorGlass.getContext('2d'),w=mirrorGlass.width,h=mirrorGlass.height,k=w/640;
+  g.fillStyle='#c9e4ee';g.fillRect(0,0,w,h);
+  // a few pale pencil glints, like a drawn mirror
+  g.lineCap='round';g.strokeStyle='#eef7fa';
+  for(const [x,y,len,lw] of [[90,110,120,16],[135,80,90,9],[470,360,100,12]]){
+    g.lineWidth=lw*k;g.beginPath();g.moveTo(x*k,(y+len*.4)*k);g.lineTo((x+len*.6)*k,(y-len*.2)*k);g.stroke();
+  }
+}
+const mirrorSteamBase=document.createElement('canvas');
+mirrorSteamBase.width=mirrorSteam.width;mirrorSteamBase.height=mirrorSteam.height;
+let mirrorStrokes=[],mirrorStroke=null,mirrorEdges=0,mirrorMouseEdges=0; // each stroke = list of drawn segments (kept for undo)
+function paintSteam(){
+  const g=mirrorSteam.getContext('2d'),w=mirrorSteam.width,h=mirrorSteam.height,k=w/640;
+  g.globalCompositeOperation='source-over';g.clearRect(0,0,w,h);
+  g.fillStyle='#e4e8ea';g.fillRect(0,0,w,h);
+  g.lineCap='round';
+  // soft crayon texture: short pale and grey strokes, flat colours, low opacity
+  for(let i=0;i<Math.round(260*k*k);i++){
+    const x=random(0,w),y=random(0,h),a=random(-1.1,-.2),len=random(10,42)*k;
+    g.globalAlpha=random(.25,.5);g.strokeStyle=Math.random()<.5?'#f3f5f6':'#d3d9dc';g.lineWidth=random(3,8)*k;
+    g.beginPath();g.moveTo(x,y);g.lineTo(x+Math.cos(a)*len,y+Math.sin(a)*len);g.stroke();
+  }
+  // tiny water drops
+  g.strokeStyle='#f6f8f9';
+  for(let i=0;i<Math.round(46*k*k);i++){
+    g.globalAlpha=.6;g.lineWidth=2*k;g.beginPath();g.arc(random(8,w-8),random(8,h-8),random(2,5)*k,0,Math.PI*2);g.stroke();
+  }
+  g.globalAlpha=1;
+  // keep a copy of the fresh steam so "다 지우기" and "되돌리기" can bring it back
+  const b=mirrorSteamBase.getContext('2d');b.clearRect(0,0,w,h);b.drawImage(mirrorSteam,0,0);
+  mirrorStrokes=[];mirrorStroke=null;mirrorLast=null;updateMirrorButtons();
+}
+function drawMirrorSeg(g,s){
+  g.save();g.globalCompositeOperation='destination-out';g.lineCap='round';g.lineJoin='round';
+  g.lineWidth=s.w;g.beginPath();g.moveTo(s.x1,s.y1);g.lineTo(s.x2,s.y2);g.stroke();g.restore();
+}
+function redrawMirror(){
+  const g=mirrorSteam.getContext('2d');
+  g.globalCompositeOperation='source-over';g.clearRect(0,0,mirrorSteam.width,mirrorSteam.height);
+  g.drawImage(mirrorSteamBase,0,0);
+  for(const stroke of mirrorStrokes)for(const seg of stroke)drawMirrorSeg(g,seg);
+}
+function updateMirrorButtons(){
+  $('mirrorUndo').disabled=!mirrorStrokes.length;
+  $('mirrorClear').disabled=!mirrorStrokes.length;
+}
+function mirrorPenUp(){mirrorLast=null;mirrorStroke=null}
+function undoMirror(){
+  if(state.phase!=='mirror'||!mirrorStrokes.length)return;
+  mirrorStrokes.pop();mirrorPenUp();redrawMirror();updateMirrorButtons();
+}
+function clearMirror(){
+  if(state.phase!=='mirror'||!mirrorStrokes.length)return;
+  mirrorStrokes=[];mirrorPenUp();redrawMirror();updateMirrorButtons();
+}
+$('mirrorUndo').addEventListener('click',undoMirror);
+$('mirrorClear').addEventListener('click',clearMirror);
+function wipeMirror(p){
+  const rect=mirrorSteam.getBoundingClientRect();
+  if(!rect.width){mirrorPenUp();return}
+  // screen position -> canvas position, so it stays correct at any mirror size
+  const x=(p.x-rect.left)/rect.width*mirrorSteam.width,y=(p.y-rect.top)/rect.height*mirrorSteam.height;
+  if(x<0||y<0||x>mirrorSteam.width||y>mirrorSteam.height){mirrorPenUp();return}
+  const k=mirrorScale();
+  // tracking glitch: a huge jump in one frame is not drawn; a new stroke can start from the new spot
+  if(mirrorLast&&dist(mirrorLast,{x,y})>mirrorSteam.width*MIRROR_JUMP_FRACTION){mirrorStroke=null;mirrorLast={x,y};return}
+  if(!mirrorStroke){mirrorStroke=[];mirrorStrokes.push(mirrorStroke);updateMirrorButtons()}
+  const from=mirrorLast||{x,y};
+  const seg={x1:from.x,y1:from.y,x2:x+random(-.8,.8)*k,y2:y+random(-.8,.8)*k,w:(18+Math.sin(x*.03+y*.02)*2.4)*k};
+  mirrorStroke.push(seg);drawMirrorSeg(mirrorSteam.getContext('2d'),seg);
+  mirrorLast={x,y};
+}
+function mirrorSnapshot(){
+  // the saved picture is kept small (640x480) for the result card
+  const out=document.createElement('canvas');out.width=640;out.height=480;
+  const g=out.getContext('2d');g.drawImage(mirrorGlass,0,0,640,480);g.drawImage(mirrorSteam,0,0,640,480);
+  return out.toDataURL('image/png');
+}
+
+/* Crayon frame (mirror + result picture). Drawn once, with random wobble, like a child's wax crayon:
+   a paper ring, thick uneven strokes in the four palette colours that change crayon along the way,
+   white streaks and paper-coloured specks for the waxy grain, a thin pencil edge and a few tiny bubbles. */
+const FRAME_W=1400,FRAME_H=1080,FRAME_BAND=60;
+const CRAYON_COLORS=['#79c3e3','#f49aaa','#d0b1ed','#a5d99c'];
+function frameOutline(inset,r,step=7){
+  const x=inset,y=inset,w=FRAME_W-2*inset,h=FRAME_H-2*inset,pts=[];
+  const line=(x1,y1,x2,y2)=>{const n=Math.max(1,Math.round(Math.hypot(x2-x1,y2-y1)/step));for(let i=0;i<n;i++)pts.push({x:x1+(x2-x1)*i/n,y:y1+(y2-y1)*i/n})};
+  const arc=(cx,cy,a0,a1)=>{const n=Math.max(4,Math.round(r*Math.abs(a1-a0)/step));for(let i=0;i<n;i++){const a=a0+(a1-a0)*i/n;pts.push({x:cx+Math.cos(a)*r,y:cy+Math.sin(a)*r})}};
+  line(x+r,y,x+w-r,y);arc(x+w-r,y+r,-Math.PI/2,0);
+  line(x+w,y+r,x+w,y+h-r);arc(x+w-r,y+h-r,0,Math.PI/2);
+  line(x+w-r,y+h,x+r,y+h);arc(x+r,y+h-r,Math.PI/2,Math.PI);
+  line(x,y+h-r,x,y+r);arc(x+r,y+r,Math.PI,Math.PI*1.5);
+  return pts;
+}
+function outlineNormals(pts){
+  const n=pts.length;
+  return pts.map((_,i)=>{const a=pts[(i+n-1)%n],b=pts[(i+1)%n],tx=b.x-a.x,ty=b.y-a.y,l=Math.hypot(tx,ty)||1;return{x:ty/l,y:-tx/l}});
+}
+function wobbleOutline(pts,amp,seed){
+  const nr=outlineNormals(pts);
+  return pts.map((p,i)=>{const o=amp*(Math.sin(i*.09+seed)*.6+Math.sin(i*.23+seed*2.3)*.4);return{x:p.x+nr[i].x*o,y:p.y+nr[i].y*o}});
+}
+function tracePoly(g,pts){g.moveTo(pts[0].x,pts[0].y);for(let i=1;i<pts.length;i++)g.lineTo(pts[i].x,pts[i].y);g.closePath()}
+function buildCrayonFrame(){
+  const c=document.createElement('canvas');c.width=FRAME_W;c.height=FRAME_H;
+  const g=c.getContext('2d'),paper='#f6faff';
+  g.lineCap='round';g.lineJoin='round';
+  // 1) paper ring with a rounded hole for the glass
+  const outer=wobbleOutline(frameOutline(10,96),4,1.3),hole=wobbleOutline(frameOutline(FRAME_BAND,38),3,4.1);
+  g.beginPath();tracePoly(g,outer);tracePoly(g,hole);g.fillStyle=paper;g.fill('evenodd');
+  // 2) thick crayon band along the middle of the ring, changing colour every stretch
+  const mid=wobbleOutline(frameOutline(35,68),5,2.2),nr=outlineNormals(mid),n=mid.length,chunks=8;
+  for(let k=0;k<chunks;k++){
+    const a=Math.floor(n*k/chunks)-7,b=Math.floor(n*(k+1)/chunks)+7;
+    for(let pass=0;pass<6;pass++){
+      g.strokeStyle=CRAYON_COLORS[k%4];g.globalAlpha=.5+.1*(pass%3);g.lineWidth=random(30,44);
+      g.beginPath();
+      for(let i=a;i<=b;i++){
+        const p=mid[((i%n)+n)%n],jx=Math.sin(i*.31+pass*1.7+k)*5,jy=Math.cos(i*.27+pass*2.1+k)*5;
+        i===a?g.moveTo(p.x+jx,p.y+jy):g.lineTo(p.x+jx,p.y+jy);
+      }
+      g.stroke();
+    }
+  }
+  // 3) waxy streaks that follow the stroke direction
+  for(let s=0;s<90;s++){
+    const start=Math.floor(random(0,n)),len=Math.floor(random(25,90)),off=random(-19,19);
+    g.strokeStyle=s%3?'#ffffff':'#7a8fa0';g.globalAlpha=s%3?random(.25,.45):random(.08,.16);g.lineWidth=random(1.5,3.5);
+    g.beginPath();
+    for(let i=0;i<len;i++){const j=(start+i)%n,p=mid[j];i?g.lineTo(p.x+nr[j].x*off,p.y+nr[j].y*off):g.moveTo(p.x+nr[j].x*off,p.y+nr[j].y*off)}
+    g.stroke();
+  }
+  // 4) grain: tiny paper-coloured gaps and a few dark flecks
+  for(let s=0;s<3400;s++){
+    const j=Math.floor(random(0,n)),off=random(-26,26),p=mid[j];
+    g.globalAlpha=s%9?random(.35,.8):.16;g.fillStyle=s%9?paper:'#5a7a8a';
+    g.beginPath();g.arc(p.x+nr[j].x*off+random(-3,3),p.y+nr[j].y*off+random(-3,3),random(.6,2.1),0,Math.PI*2);g.fill();
+  }
+  // 5) thin pencil edges, like the paper boxes (each drawn twice, slightly apart)
+  g.strokeStyle='#2b2828';
+  for(const [poly,w] of [[outer,3.6],[hole,4]]){
+    g.globalAlpha=.8;g.lineWidth=w;g.beginPath();tracePoly(g,poly);g.stroke();
+  }
+  g.globalAlpha=.32;g.lineWidth=2;
+  g.beginPath();tracePoly(g,wobbleOutline(frameOutline(11,96),5,6.2));g.stroke();
+  g.beginPath();tracePoly(g,wobbleOutline(frameOutline(FRAME_BAND+1,38),4,7.7));g.stroke();
+  // 6) a few tiny crayon bubbles sitting on the frame
+  for(const [at,off,r] of [[.05,0,14],[.075,30,8],[.29,-6,16],[.47,22,10],[.64,0,13],[.79,-12,9],[.93,14,15]]){
+    const j=Math.floor(n*at),p=mid[j],x=p.x+nr[j].x*off,y=p.y+nr[j].y*off;
+    blobPath(g,x,y,r,r,at*40,.08,14);
+    g.globalAlpha=.6;g.fillStyle='#fffdf8';g.fill();
+    g.globalAlpha=.95;g.strokeStyle='#fffdf8';g.lineWidth=4.5;g.stroke();
+    g.globalAlpha=.55;g.strokeStyle='#2b2828';g.lineWidth=1.6;g.stroke();
+    g.globalAlpha=.9;g.strokeStyle='#fffdf8';g.lineWidth=3;g.beginPath();g.arc(x-r*.1,y-r*.1,r*.55,3.5,4.7);g.stroke();
+  }
+  g.globalAlpha=1;
+  return c;
+}
+const crayonFrame=buildCrayonFrame();
+$('mirrorFrameArt').getContext('2d').drawImage(crayonFrame,0,0);
+$('resultMirrorFrame').getContext('2d').drawImage(crayonFrame,0,0,$('resultMirrorFrame').width,$('resultMirrorFrame').height);
+
+function clearMirrorPicture(){
+  state.mirrorPicture=null;mirrorLast=null;mirrorStroke=null;
+  $('resultMirrorFigure').hidden=true;$('resultMirrorImg').removeAttribute('src');
+}
+function showMirrorIntro(){
+  showMessage('목욕이 끝났어요',say([
+    '거울에 김이 서렸어요.',
+    '그림을 그려 볼까요?',
+    '마우스는 누른 채 그려요.'
+  ],[
+    '그림을 그려 볼까요?',
+    '마우스는 누른 채 그려요.'
+  ]),'거울 보러 가기',()=>enterStage('mirror'),'draw');
+}
+function startMirror(){
+  setPlayVisible(true);hideHUD();phase('mirror');
+  state.balls=[];state.particles=[];state.paused=false;
+  state.mirrorTime=MIRROR_SECONDS;mirrorLast=null;paintSteam();
+  only('mirrorScreen');
+  // timer and note live next to the mirror (inside mirrorScreen), never on top of it
+  $('mirrorTimeValue').textContent=String(MIRROR_SECONDS);
+  $('mirrorNote').textContent=state.mode==='mouse'?say('마우스를 누른 채 움직이면 그림이 그려져요.','마우스를 누르고 움직여요.'):say('엄지와 검지를 붙인 채로 움직이면 그림이 그려져요.','손가락을 붙이고 움직여요.')+'\n마우스는 누른 채 그려요.';
+}
+function finishMirror(){
+  if(state.phase!=='mirror')return;
+  state.mirrorPicture=mirrorSnapshot();
+  showFinalResults();
+}
+$('mirrorDone').addEventListener('click',finishMirror);
+paintMirrorGlass();
+const RANK_PAGE_SIZE=5;
+const finalView={records:[],rank:-1,page:0};
+function renderFinalRanking(){
   const list=$('finalRankingList');list.replaceChildren();
-  for(let i=0;i<records.length;i++){
-    const entry=records[i],current=entry.name.trim().toLocaleLowerCase()===currentKey;
+  const {records,rank}=finalView,pages=Math.max(1,Math.ceil(records.length/RANK_PAGE_SIZE));
+  finalView.page=clamp(finalView.page,0,pages-1);
+  const start=finalView.page*RANK_PAGE_SIZE,currentKey=recordKey(state.name,state.age);
+  for(let i=start;i<Math.min(records.length,start+RANK_PAGE_SIZE);i++){
+    const entry=records[i],current=recordKey(entry.name,entry.age)===currentKey;
     const row=document.createElement('div');
-    row.className='final-ranking-row'+(current?' is-current':'');
+    row.className='final-ranking-row'+(current?' is-current':'')+(i<3?' rank-'+(i+1):'');
     if(current)row.setAttribute('aria-current','true');
     const position=document.createElement('span');position.className='final-position';position.textContent=`${i+1}위`;
-    const who=document.createElement('span');who.className='final-name';who.textContent=entry.name;
-    if(current){const strong=document.createElement('strong');strong.textContent=entry.name;who.replaceChildren(strong)}
+    const who=document.createElement('span');who.className='final-name';
+    if(i<3){const star=document.createElement('span');star.className='record-star '+['gold','silver','bronze'][i];star.textContent='★';who.append(star)}
+    const text=document.createElement('span');text.className='final-name-text';
+    if(current){const strong=document.createElement('strong');strong.textContent=recordLabel(entry);text.append(strong)}
+    else text.textContent=recordLabel(entry);
+    who.append(text);
+    if(current){ // a small bubble in the player's own colour instead of an underline
+      const bubble=document.createElement('canvas');bubble.className='final-bubble';bubble.width=bubble.height=48;bubble.setAttribute('aria-hidden','true');
+      bubble.getContext('2d').drawImage(bubbleSprite(state.selectedColor),0,0,48,48);
+      who.append(bubble);
+    }
     const point=document.createElement('strong');point.className='final-points';point.textContent=`${entry.score}점`;
     row.append(position,who,point);list.append(row);
   }
   if(!records.length){
     const empty=document.createElement('p');empty.textContent='아직 저장된 기록이 없어요.';list.append(empty);
   }
-  // Make the current player's bold-highlighted row visible without removing other players.
-  if(rank>=0){
-    requestAnimationFrame(()=>{
-      const rows=list.querySelectorAll('.final-ranking-row');
-      const first=rows[0],at=rows[Math.max(0,rank-3)];
-      if(!first||!at)return;
-      list.scrollTop=Math.max(0,at.offsetTop-first.offsetTop);
-    });
-  }
+  $('rankPage').textContent=`${finalView.page+1} / ${pages}`;
+  $('rankPrev').disabled=finalView.page<=0;
+  $('rankNext').disabled=finalView.page>=pages-1;
+}
+$('rankPrev').addEventListener('click',()=>{finalView.page--;renderFinalRanking()});
+$('rankNext').addEventListener('click',()=>{finalView.page++;renderFinalRanking()});
+function showFinalResults(){
+  phase('result');setPlayVisible(false);only('resultScreen');Sound.play('celebrate');
+  $('finalPlayer').textContent='오늘의 기록';
+  $('finalTotalScore').textContent=String(state.total);
+  if(state.mirrorPicture){$('resultMirrorImg').src=state.mirrorPicture;$('resultMirrorFigure').hidden=false}
+  else $('resultMirrorFigure').hidden=true;
+  const records=allRecords().sort((a,b)=>b.score-a.score||a.name.localeCompare(b.name));
+  const currentKey=recordKey(state.name,state.age);
+  const rank=records.findIndex(r=>recordKey(r.name,r.age)===currentKey);
+  $('finalRank').textContent=rank>=0?`현재 최고 기록 순위: ${rank+1}위`:'이번 기록은 10위 안에 들지 못했어요.';
+  finalView.records=records;finalView.rank=rank;
+  finalView.page=rank>=0?Math.floor(rank/RANK_PAGE_SIZE):0; // open on the page with the current player
+  renderFinalRanking();
   refreshLayout();
 }
 /* ---------- TWO ISOLATED HAND TRACKING SENSORS ---------- */
@@ -724,17 +1245,17 @@ function resetNavigationHand(){
     holdProgress:0,clickAnchor:null});
 }
 function navDetectionEnabled(){
-  return ['navigation','story','profile','color','message','my','reverse','giant','burst','result'].includes(state.phase);
+  return ['navigation','story','profile','color','message','my','reverse','duck','giant','burst','mirror','result'].includes(state.phase);
 }
 function gameplayDetectionEnabled(){
-  return ['soap','soap-vanish','my','reverse','giant','burst'].includes(state.phase);
+  return ['soap','soap-vanish','my','reverse','duck','giant','burst','mirror'].includes(state.phase);
 }
 function detectHand(now){
   if(!state.camera||video.readyState<2)return;
   if(gameplayDetectionEnabled())detectSensor('gameplay',now,
-    ['my','reverse','giant','soap'].includes(state.phase)?16:55);
+    ['my','reverse','duck','giant','soap','mirror'].includes(state.phase)?16:55);
   if(navDetectionEnabled())detectSensor('navigation',now,
-    ['my','reverse','giant'].includes(state.phase)?115:34);
+    PLAY_PHASES.includes(state.phase)?115:state.phase==='mirror'?70:34);
 }
 function detectSensor(kind,now,interval){
   const s=sensors[kind];
@@ -771,7 +1292,8 @@ function readGameplayHand(pts,now,vw,vh){
   const palm=Math.max(1,dist(pts[5],pts[17]));
   const center=avgOf(pts,PALM);
   const gap=dist(pts[4],pts[8])/palm;
-  const pinchNow=wasVisible&&h.pinch?gap<.91:gap<.72;
+  const releaseGap=state.phase==='mirror'?MIRROR_RELEASE_GAP:.91; // easier pen-up in the mirror only
+  const pinchNow=wasVisible&&h.pinch?gap<releaseGap:gap<.72;
   if(!wasVisible){h.pinch=pinchNow;h.pinchCandidate=pinchNow;h.pinchCount=2}
   else{
     if(pinchNow===h.pinchCandidate)h.pinchCount++;
@@ -779,12 +1301,13 @@ function readGameplayHand(pts,now,vw,vh){
     // A single confirmed landmark frame fires an edge; this catches fast pinches.
     // Hysteresis (0.72 close / 0.91 open) prevents oscillation from jitter.
     if(pinchNow!==h.pinch && now-(h.lastGestureEdge||0)>48){
-      h.pinch=pinchNow;h.lastGestureEdge=now;
+      h.pinch=pinchNow;h.lastGestureEdge=now;h.edges=(h.edges||0)+1;
       if(pinchNow)handInput.pinchAt=now;
       else handInput.releaseAt=now;
     }
   }
   h.rawCenter=center;h.target=zonePoint(center.x/vw,center.y/vh);
+  if(!h.anchor||!wasVisible||dist(h.anchor,h.target)>14){h.anchor={...h.target};h.movedAt=now} // when did the hand last really move (mouse or hand: the newer one leads)
   h.cover=coverPoint(center.x/vw,center.y/vh);
   const rawThumb=zonePoint(pts[4].x/vw,pts[4].y/vh);
   const rawIndex=zonePoint(pts[8].x/vw,pts[8].y/vh);
@@ -832,6 +1355,30 @@ function takeRelease(now){
   handInput.releaseAt=0;
   return !!ok;
 }
+/* V19.9: mouse press = pinch, mouse release = spread. Presses on buttons or paper cards never count. */
+function takeMousePress(now){
+  const ok=mouse.pressAt&&now>=inputLockUntil&&now-mouse.pressAt<390;
+  mouse.pressAt=0;return !!ok;
+}
+function takeMouseRelease(now){
+  const ok=mouse.releaseAt&&now>=inputLockUntil&&now-mouse.releaseAt<390;
+  mouse.releaseAt=0;return !!ok;
+}
+const isUiTarget=el=>!!(el&&el.closest&&el.closest('button,input,a,label,.paper-box,.run-history,.score-cloud,.timer-cloud,.little-caption,.gesture-guide,.mini-controls,.toast'));
+function mouseLeads(){return mouse.seen&&(!state.hand.visible||mouse.movedAt>(state.hand.movedAt||0))}
+window.addEventListener('mousemove',e=>{
+  if(!mouse.seen||Math.hypot(e.clientX-mouse.x,e.clientY-mouse.y)>1.5)mouse.movedAt=performance.now();
+  mouse.x=e.clientX;mouse.y=e.clientY;mouse.seen=true;
+});
+window.addEventListener('mousedown',e=>{
+  if(e.button!==0)return;
+  mouse.x=e.clientX;mouse.y=e.clientY;mouse.seen=true;mouse.movedAt=performance.now();
+  if(isUiTarget(e.target))return;
+  mouse.down=true;mouse.presses++;mouse.pressAt=performance.now();
+});
+function mouseUp(){if(!mouse.down)return;mouse.down=false;mouse.releaseAt=performance.now()}
+window.addEventListener('mouseup',e=>{if(e.button===0)mouseUp()});
+window.addEventListener('blur',mouseUp);
 
 /* ---------- PINK FINGERTIPS / separate sensor display ---------- */
 function updateFingertipDots(){
@@ -848,6 +1395,8 @@ function updateFingertipDots(){
   indexEl.hidden=!showIndex;thumbEl.hidden=!showGame;
   if(showIndex){indexEl.style.left=clamp(indexPoint.x,0,W)+'px';indexEl.style.top=clamp(indexPoint.y,0,H)+'px'}
   if(showGame){thumbEl.style.left=clamp(game.thumb.x,0,W)+'px';thumbEl.style.top=clamp(game.thumb.y,0,H)+'px'}
+  const pen=showGame&&state.phase==='mirror'; // mirror: dashed rings = pen up, one solid crayon dot = pen down
+  for(const el of [indexEl,thumbEl]){el.classList.toggle('pen-down',pen&&game.pinch);el.classList.toggle('pen-up',pen&&!game.pinch)}
   thumbEl.classList.toggle('touching',showGame&&game.pinch);
   indexEl.classList.toggle('touching',showGame&&game.pinch);
 }
@@ -863,15 +1412,17 @@ function visibleInteractiveAt(x,y){
   return target;
 }
 function updateHandHover(){
+  const hoverBefore=highlighted;
   highlighted?.classList.remove('hand-hover');highlighted=null;
   const n=navSensor;
   if(!n.visible||!navDetectionEnabled())return;
   const at=n.index;
   const target=visibleInteractiveAt(at.x,at.y);
   if(!target)return;
-  if(['my','reverse','giant'].includes(state.phase) &&
-     !['pauseBtn','playBtn','restartBtn','backStageBtn','homeResetBtn'].includes(target.id))return;
+  if(PLAY_PHASES.includes(state.phase) &&
+     !PLAY_UI_IDS.includes(target.id))return;
   highlighted=target;highlighted.classList.add('hand-hover');
+  if(hoverBefore!==target)Sound.play('uiHover'); // the finger just started hovering this button
 }
 function activateHandTarget(target){
   if(!target)return false;
@@ -895,8 +1446,8 @@ function selectViaIndexDwell(now){
   const p=n.index;
   const target=visibleInteractiveAt(p.x,p.y);
   if(!target){resetHold();return false}
-  if(['my','reverse','giant'].includes(state.phase)&&
-    !['pauseBtn','playBtn','restartBtn','backStageBtn','homeResetBtn'].includes(target.id)){resetHold();return false}
+  if(PLAY_PHASES.includes(state.phase)&&
+    !PLAY_UI_IDS.includes(target.id)){resetHold();return false}
 
   // Releasing the previously clicked position requires an intentional move.
   // Screen transitions can replace the button in place; this avoids chaining.
@@ -920,14 +1471,17 @@ function selectViaIndexDwell(now){
 function update(dt,now,guideDt=dt){
   const h=state.hand;
   if(state.paused)return;
-  if(state.phase==='soap'&&h.visible)moveSoapWithHand(h.index,dt);
+  if(state.phase==='soap'){
+    if(mouseLeads())moveSoapWithHand(now-mouse.movedAt<350?mouse:state.soap,dt); // the soap follows the cursor while it moves
+    else if(h.visible)moveSoapWithHand(h.index,dt);
+  }
   if(state.phase==='my'||state.phase==='reverse'){
     if(state.guideUntil>0||!$('gestureGuide').hidden){
       state.guideUntil=Math.max(0,state.guideUntil-guideDt*1000);
       if(state.guideUntil<=0)finishGestureGuide();
       // While the guide is visible: leave bubbles and the 20-second timer paused.
     }else{
-      state.remaining=Math.max(0,state.remaining-guideDt);$('timeValue').textContent=String(Math.ceil(state.remaining));
+      state.remaining=Math.max(0,state.remaining-guideDt);$('timeValue').textContent=String(Math.ceil(state.remaining));tickWatch(state.remaining);
       state.spawnTime-=dt;
       if(state.spawnTime<=0){spawnBubble();state.spawnTime=clamp((.40-state.speed*.0022)*100/state.bubbleDensity,.13,.55)+random(-.02,.04)}
       updateBubbles(dt);
@@ -937,21 +1491,43 @@ function update(dt,now,guideDt=dt){
         const bubble=bubbleUnderHand();
         if(bubble)popBall(bubble,now);
       }
+      if(takeMousePress(now)){ // mouse click = pinch (same reach, same points)
+        const bubble=bubbleNear(mouse);
+        if(bubble)popBall(bubble,now);
+      }
       if(state.remaining<=0)endRound(state.phase);
     }
   }
+  if(state.phase==='duck')updateDuck(dt,guideDt);
+  if(state.phase==='mirror'){
+    state.mirrorTime=Math.max(0,state.mirrorTime-guideDt);
+    $('mirrorTimeValue').textContent=String(Math.ceil(state.mirrorTime));tickWatch(state.mirrorTime);
+    // Lines are drawn ONLY while thumb + index touch; otherwise the pen is lifted.
+    if(mouse.down&&now>=inputLockUntil){ // mouse button held = pen down, every press = a new stroke
+      if(mouse.presses!==mirrorMouseEdges){mirrorMouseEdges=mouse.presses;mirrorPenUp()}
+      wipeMirror(mouse);
+    }else if(h.visible&&h.pinch&&h.pinchPoint&&now>=inputLockUntil){
+      if((h.edges||0)!==mirrorEdges){mirrorEdges=h.edges||0;mirrorPenUp()} // every new pinch = a new stroke
+      wipeMirror(h.pinchPoint);
+    }else{mirrorPenUp();mirrorEdges=h.edges||0}
+    if(state.mirrorTime<=0)finishMirror();
+  }
   if(state.phase==='giant'){
     state.giantTime=Math.max(0,state.giantTime-guideDt);
-    $('timeValue').textContent=String(Math.ceil(state.giantTime));
-    if(!h.visible&&state.giantArmed){state.giantArmed=false;giantHint()}
-    if(takePinch(now)&&!state.giantArmed){state.giantArmed=true;audioNote(520,.07,.03);giantHint()}
-    if(state.giantArmed&&takeRelease(now)){state.giantArmed=false;growGiant(now);if(state.phase==='giant')giantHint()}
+    $('timeValue').textContent=String(Math.ceil(state.giantTime));tickWatch(state.giantTime);
+    if(!h.visible&&state.giantArmed&&state.giantArmedBy!=='mouse'){state.giantArmed=false;giantHint()}
+    if(takePinch(now)&&!state.giantArmed){state.giantArmed=true;state.giantArmedBy='hand';Sound.play('giantArm');giantHint()}
+    if(takeMousePress(now)&&!state.giantArmed){state.giantArmed=true;state.giantArmedBy='mouse';Sound.play('giantArm');giantHint()} // mouse down = pinch
+    if(state.giantArmed&&state.giantArmedBy==='hand'&&takeRelease(now)){state.giantArmed=false;growGiant(now);if(state.phase==='giant')giantHint()}
+    if(state.giantArmed&&state.giantArmedBy==='mouse'&&takeMouseRelease(now)){state.giantArmed=false;growGiant(now);if(state.phase==='giant')giantHint()} // mouse up = spread
     if(state.phase==='giant'&&state.giantTime<=0){
       phase('giant-timeout');hideHUD();
-      showMessage('비눗방울을 다시 키워 볼까요?',[
+      showMessage('비눗방울을 다시 키워 볼까요?',say([
         `이번에는 ${state.giantStep}번 키웠어요.`,
-        '큰 비눗방울은 5번 키워야 터져요.'
-      ],'다시 도전하기',startGiant,'spread');
+        '다섯 번 키우면 터져요.'
+      ],[
+        `이번에는 ${state.giantStep}번 키웠어요.`
+      ]),'다시 도전하기',startGiant,'spread');
     }
   }
   for(let idx=state.particles.length-1;idx>=0;idx--){
@@ -1029,6 +1605,29 @@ function drawSpecialBubble(b,g=ctx){
   }
   g.restore();
 }
+/* V19.4: soft soap-bubble motion. Only the DRAWING is transformed; b.x, b.y and b.r (hit area) never change. */
+function bubbleMotion(b,t){
+  const seed=(b.seed||0)+(b.baseX||b.x||0)*.011;
+  let sx=1,sy=1,rot=0,pivot=0;
+  const a=.06;                                           // about 6 percent: clearly visible, still gentle
+  const w=1.3+(seed%1)*.7;                               // each bubble has its own slow rhythm
+  const wob=Math.sin(t*w+seed*3.1);
+  sx=1+a*wob;sy=1-a*.85*Math.sin(t*w*1.07+seed*3.1+.9);   // offset phases: wide when not tall
+  rot=Math.sin(t*.8+seed*2.3)*.055;
+  if(b.settled){
+    const bornAt=b.landAt??(b.landAt=t),k=t-bornAt;
+    const squish=Math.exp(-k*5)*Math.cos(k*15);          // small soft squish, then settle
+    const breathe=.026*Math.sin(t*1.5+seed*4.2);         // very small breathing pulse
+    sx=1+breathe*.6+.15*squish;sy=1+breathe-.21*squish;rot*=.4;
+    pivot=b.r*.9;                                        // squash from the bottom so the bubble stays seated on the pile
+  }
+  return{sx,sy,rot,pivot};
+}
+function drawJiggly(b,g=ctx){
+  const m=bubbleMotion(b,gameVisualSeconds);
+  g.save();g.translate(b.x,b.y+m.pivot);g.rotate(m.rot);g.scale(m.sx,m.sy);g.translate(-b.x,-(b.y+m.pivot));
+  drawBubble(b,g);g.restore();
+}
 function drawBubble(b,g=ctx){
   if(b.kind==='special'){drawSpecialBubble(b,g);return}
   // Ordinary bubbles use only the exact user-supplied Bubble1.png artwork, recolored at the outlines.
@@ -1096,17 +1695,89 @@ function sparkle(g,x,y,r,alpha,color='#fff'){
 }
 // Example animations: 'pinch' to pop/click, 'spread' to grow; no other gesture required.
 function drawDemo(g,kind,t,cx,cy,palmPx){
+  if(state.mode==='mouse'){drawMouseDemo(g,kind,t,cx,cy,palmPx);return}
   if(kind==='pinch'){
     const k=pingPong(t+.3,2.2),r=palmPx*.95;
     if(k<.60)drawBubble({x:cx,y:cy-palmPx*.15,r,color:state.selectedColor,kind:'target'},g);
     else sparkle(g,cx,cy-palmPx*.15,r,clamp((1-k)*2.8+.3,0,1),'#5ab9f2');
     drawHandShape(g,posePoints(lerpPose(POSES.open,POSES.pinch,k),cx,cy+palmPx*.15,palmPx),palmPx,
       {fill:k>.62?'#fbd5de':'#fffdf8',tips:true});
+  }else if(kind==='duck'){
+    // open palm slides left and right, the little duck follows a moment later
+    const hx=cx+Math.sin(t*1.5)*palmPx*1.1,dx=cx+Math.sin(t*1.5-.5)*palmPx*1.1;
+    drawDuck(g,dx,cy+palmPx*.95,palmPx*.4,Math.cos(t*1.5-.5)>=0?1:-1,t);
+    drawHandShape(g,posePoints(POSES.open,hx,cy-palmPx*.35,palmPx*.8),palmPx*.8);
+  }else if(kind==='draw'){
+    // pinched fingers travel along a wavy path and wipe a light line behind them
+    const k=clamp(((t%3)/3)/.8,0,1);
+    const P=v=>({x:cx+(v-.5)*palmPx*3.2,y:cy+palmPx*.1+Math.sin(v*Math.PI*2.2)*palmPx*.38});
+    g.save();g.strokeStyle='#bcdcea';g.lineWidth=palmPx*.2;g.lineCap='round';g.lineJoin='round';
+    g.beginPath();for(let i=0;i<=24;i++){const p=P(k*i/24);i?g.lineTo(p.x,p.y):g.moveTo(p.x,p.y)}g.stroke();g.restore();
+    const tip=P(k),pose=POSES.pinch,mid={x:(pose[4].x+pose[8].x)/2,y:(pose[4].y+pose[8].y)/2},s=palmPx*.8;
+    drawHandShape(g,posePoints(pose,tip.x-mid.x*s,tip.y-mid.y*s,s),s,{fill:'#fbd5de',tips:true});
   }else if(kind==='spread'){
     const k=pingPong(t,2.4),grow=1-k; // pinch (k=1) → spread (k=0)
     drawBubble({x:cx+palmPx*1.25,y:cy-palmPx*.75,r:palmPx*(.32+grow*.42),color:state.selectedColor,kind:'giant'},g);
     drawHandShape(g,posePoints(lerpPose(POSES.open,POSES.pinch,k),cx-palmPx*.45,cy+palmPx*.35,palmPx),palmPx,{tips:true});
   }
+}
+/* V20: the mouse versions of the demos. A hand-drawn paper pointer (same dark pencil line as the paper hand). */
+function drawPointer(g,x,y,s,pressed=false){
+  g.save();g.translate(x,y+(pressed?s*.1:0));g.scale(s,s);g.lineJoin='round';g.lineCap='round';
+  g.beginPath();g.moveTo(0,0);g.lineTo(.6,17.6);g.lineTo(4.5,13.7);g.lineTo(7.7,20.8);g.lineTo(11.3,19.1);g.lineTo(8.2,12.3);g.lineTo(14.1,11.9);g.closePath();
+  g.shadowColor='rgba(38,82,122,.25)';g.shadowBlur=5;g.shadowOffsetY=2.5;
+  g.fillStyle=pressed?'#fbd5de':'#fffdf8';g.strokeStyle='#2b2828';g.lineWidth=2.3;g.fill();g.shadowColor='transparent';g.stroke();
+  g.restore();
+}
+function clickRing(g,x,y,r,alpha){
+  if(alpha<=0)return;
+  g.save();g.globalAlpha=alpha;g.strokeStyle='#f49aaa';g.lineWidth=3;g.setLineDash([6,5]);g.lineCap='round';
+  g.beginPath();g.arc(x,y,r,0,Math.PI*2);g.stroke();g.restore();
+}
+function demoLabel(g,text,x,y,size){g.save();g.fillStyle='#1c669e';g.font=`700 ${size}px Gaegu, sans-serif`;g.textAlign='center';g.fillText(text,x,y);g.restore()}
+function drawMouseDemo(g,kind,t,cx,cy,p){
+  const s=p*.042,ease3=m=>m*m*(3-2*m);
+  if(kind==='pinch'){ // the pointer comes to a bubble and clicks it
+    const c=(t%2.4)/2.4,bx=cx,by=cy-p*.1,r=p*.95,sx=cx+p*1.5,sy=cy+p*1.0;
+    const m=ease3(clamp(c/.45,0,1)),px=sx+(bx-sx)*m,py=sy+(by-sy)*m;
+    if(c<.55)drawBubble({x:bx,y:by,r,color:state.selectedColor,kind:'target'},g);
+    else sparkle(g,bx,by,r,clamp(1-(c-.55)/.3,0,1),'#5ab9f2');
+    clickRing(g,bx,by,r*.5+(c-.5)*p*2,c>.5&&c<.75?1-(c-.5)/.25:0);
+    drawPointer(g,px,py,s,c>.5&&c<.7);
+  }else if(kind==='spread'){ // press = pinch, release = spread
+    const c=(t%3)/3,bx=cx+p*.9,by=cy-p*.2;
+    const grow=clamp((c-.55)/.2,0,1),r=p*(.32+ease3(grow)*.42);
+    drawBubble({x:bx,y:by,r,color:state.selectedColor,kind:'giant'},g);
+    const pressed=c>.15&&c<.55;
+    clickRing(g,bx,by,r+p*.1,pressed?.8:0);
+    drawPointer(g,bx-p*.15,by+p*.2,s,pressed);
+    if(pressed)demoLabel(g,'누르고',cx-p*1.2,cy+p*.5,Math.round(p*.34));
+    else if(c>=.55&&c<.95)demoLabel(g,'떼요!',cx-p*1.2,cy+p*.5,Math.round(p*.34));
+  }else if(kind==='duck'){ // the pointer slides, the duck follows a moment later
+    const hx=cx+Math.sin(t*1.5)*p*1.1,dx=cx+Math.sin(t*1.5-.5)*p*1.1;
+    drawDuck(g,dx,cy+p*.95,p*.4,Math.cos(t*1.5-.5)>=0?1:-1,t);
+    drawPointer(g,hx,cy-p*.3,s);
+  }else if(kind==='draw'){ // press, drag along a wavy line, the line is wiped behind it
+    const k=clamp(((t%3)/3)/.8,0,1);
+    const P=v=>({x:cx+(v-.5)*p*3.2,y:cy+p*.1+Math.sin(v*Math.PI*2.2)*p*.38});
+    g.save();g.strokeStyle='#bcdcea';g.lineWidth=p*.2;g.lineCap='round';g.lineJoin='round';
+    g.beginPath();for(let i=0;i<=24;i++){const q=P(k*i/24);i?g.lineTo(q.x,q.y):g.moveTo(q.x,q.y)}g.stroke();g.restore();
+    const tip=P(k);drawPointer(g,tip.x,tip.y,s,true);
+  }
+}
+// Mouse guide (after choosing "마우스로 놀기"): a pointer comes to a button and clicks it.
+function drawMouseClickDemo(g,t){
+  const w=g.canvas.width,h=g.canvas.height,c=(t%2.4)/2.4;
+  g.clearRect(0,0,w,h);
+  g.save();g.translate(w*.5,h*.5);
+  g.fillStyle='#f6faff';g.strokeStyle='#2b2828';g.lineWidth=3.5;
+  g.beginPath();if(g.roundRect)g.roundRect(-86,-55,174,59,[18,14,17,15]);else g.rect(-86,-55,174,59);g.fill();g.stroke();
+  g.font='700 26px Gaegu, sans-serif';g.textAlign='center';g.fillStyle='#1c669e';g.fillText('다음 단계',0,-18);
+  const m=clamp(c/.4,0,1),e=m*m*(3-2*m),px=70+(10-70)*e,py=95+(-26-95)*e,pressed=c>.5&&c<.68;
+  clickRing(g,10,-26,12+(c-.5)*120,c>.5&&c<.8?1-(c-.5)/.3:0);
+  drawPointer(g,px,py,2.6,pressed);
+  if(c>.55&&c<.95){g.fillStyle='#1c669e';g.font='700 19px Gaegu, sans-serif';g.textAlign='center';g.fillText('클릭!',0,42)}
+  g.restore();
 }
 function drawGiantSteps(){
   const r=clamp(Math.min(W,H)*.026,13,22),gap=r*2.9,y=r+26,x0=W/2-gap*2;
@@ -1143,17 +1814,96 @@ function drawIndexTapDemo(g,t){
 const demoCanvas=$('gestureDemo'),demoCtx=demoCanvas.getContext('2d');
 const guidePinchCanvas=$('guidePinch'),guidePinchCtx=guidePinchCanvas.getContext('2d');
 const navDemoCanvas=$('navGuideDemo'),navDemoCtx=navDemoCanvas.getContext('2d');
+/* ---------- LIVING BATHTUB WATER (V19.4) ----------
+   Everything stays inside the water of Bubble Bath-2.png (measured on the 1670x942 picture: the water's top edge is a
+   shallow curve, about y=700 in the middle and y=830 at both sides) and is drawn BEFORE the bubbles. */
+const BG_W=1670,BG_H=942;
+const water={glints:[],ripples:[],steam:[],last:0,nextRipple:1.5,nextGlint:0,nextSteam:0};
+function bgToScreen(x,y){const s=Math.max(W/BG_W,H/BG_H);return{x:(W-BG_W*s)/2+x*s,y:(H-BG_H*s)/2+y*s,s}}
+function waterTopY(xImg){const u=(xImg-835)/835;return 700+130*u*u}
+function waterPath(g){
+  g.beginPath();
+  for(let i=0;i<=24;i++){const xi=BG_W*i/24,p=bgToScreen(xi,waterTopY(xi)+6);i?g.lineTo(p.x,p.y):g.moveTo(p.x,p.y)}
+  const br=bgToScreen(BG_W,BG_H+20),bl=bgToScreen(0,BG_H+20);g.lineTo(br.x,br.y);g.lineTo(bl.x,bl.y);g.closePath();
+}
+function wobblyLine(g,pts){g.beginPath();pts.forEach((p,i)=>i?g.lineTo(p.x,p.y):g.moveTo(p.x,p.y));g.stroke()}
+function drawWaterLife(now){
+  // V19.6: runs on EVERY screen with the bathtub: the first illustration (Bubble Bath.png) and the Bubble Bath-2.png scenes.
+  const scene=world.dataset.scene,tub=scene==='my'||scene==='reverse'||scene==='giant'||scene==='illustration';
+  if(!tub||document.hidden)return;
+  const k=scene==='illustration'?.85:1;                    // a touch softer on the foam picture
+  const t=now/1000,dt=water.last?Math.min(.1,Math.max(0,t-water.last)):0;water.last=t;
+  const sc=bgToScreen(0,0).s;
+  // ---- spawn
+  if(water.glints.length<18&&t>=water.nextGlint){
+    const xi=random(70,BG_W-70),yi=random(waterTopY(xi)+24,BG_H-26),len=random(70,140);
+    const pts=[0,1,2,3,4].map(i=>({x:i*len/4,y:random(-5,5)}));
+    water.glints.push({xi,yi,pts,age:0,life:random(2.2,3.8),drift:random(-26,26),w:random(5,8),ph:random(0,6)});
+    water.nextGlint=t+random(.14,.32);
+  }
+  if(water.ripples.length<5&&t>=water.nextRipple){
+    const xi=random(200,BG_W-200),yi=random(waterTopY(xi)+60,BG_H-50);
+    water.ripples.push({xi,yi,age:0,life:random(2.4,3.0),seed:random(0,9)});water.nextRipple=t+random(.6,1.4);
+  }
+  if(water.steam.length<6&&t>=water.nextSteam){
+    const xi=random(220,BG_W-220);
+    water.steam.push({xi,yi:waterTopY(xi)+10,age:0,life:random(6,9),seed:random(0,9),sway:random(16,30)});
+    water.nextSteam=t+random(1,2);
+  }
+  const g=ctx;g.save();g.lineCap='round';g.lineJoin='round';
+  // ---- glints and ripples live on the water only
+  g.save();waterPath(g);g.clip();
+  for(let i=water.glints.length-1;i>=0;i--){
+    const q=water.glints[i];q.age+=dt;const u=q.age/q.life;if(u>=1){water.glints.splice(i,1);continue}
+    const a=Math.sin(Math.PI*u)*.95*k,p=bgToScreen(q.xi+q.drift*q.age,q.yi);
+    const pts=q.pts.map((o,n)=>({x:p.x+o.x*sc,y:p.y+(o.y+Math.sin(q.age*3.2+q.ph+n*1.3)*3)*sc})); // the stroke wobbles while it drifts
+    g.strokeStyle=`rgba(90,166,214,${(a*.55).toFixed(3)})`;g.lineWidth=q.w*.75*sc;      // soft blue shadow line underneath
+    wobblyLine(g,pts.map(o=>({x:o.x,y:o.y+q.w*.9*sc})));
+    g.strokeStyle=`rgba(255,255,255,${a.toFixed(3)})`;g.lineWidth=q.w*sc;               // the white crayon stroke
+    wobblyLine(g,pts);
+  }
+  for(let i=water.ripples.length-1;i>=0;i--){
+    const q=water.ripples[i];q.age+=dt;const u=q.age/q.life;if(u>=1){water.ripples.splice(i,1);continue}
+    const p=bgToScreen(q.xi,q.yi),rx=(12+u*130)*sc,fade=(1-u)*k;
+    const ring=(r,style,width)=>{
+      g.strokeStyle=style;g.lineWidth=width;const pts=[];
+      for(let n=0;n<=22;n++){const ang=n/22*Math.PI*2,j=1+Math.sin(ang*3+q.seed+q.age)*.05;pts.push({x:p.x+Math.cos(ang)*r*j,y:p.y+Math.sin(ang)*r*.34*j})}
+      wobblyLine(g,pts);
+    };
+    ring(rx*1.12,`rgba(90,166,214,${(fade*.6).toFixed(3)})`,4*sc);
+    ring(rx,`rgba(255,255,255,${(fade*.95).toFixed(3)})`,5*sc);
+  }
+  g.restore();
+  // ---- steam: faint wavy wisps rising from the water, gone well before the middle of the screen
+  for(let i=water.steam.length-1;i>=0;i--){
+    const q=water.steam[i];q.age+=dt;const u=q.age/q.life;if(u>=1){water.steam.splice(i,1);continue}
+    const rise=u*H*.2,a=Math.sin(Math.PI*u)*.65*k,p=bgToScreen(q.xi,q.yi);
+    const pts=[];for(let n=0;n<=7;n++){const f=n/7;pts.push({x:p.x+Math.sin(f*3.4+q.seed+q.age*.6)*q.sway*sc*(.4+f),y:p.y-rise-f*H*.08})}
+    g.strokeStyle=`rgba(255,255,255,${(a*.5).toFixed(3)})`;g.lineWidth=(44+u*18)*sc;wobblyLine(g,pts);   // soft wide body
+    g.strokeStyle=`rgba(255,255,255,${a.toFixed(3)})`;g.lineWidth=(20+u*10)*sc;wobblyLine(g,pts);        // brighter core
+  }
+  g.restore();
+}
 function render(now){
   ctx.clearRect(0,0,W,H);
+  drawWaterLife(now);
   if(['my','reverse'].includes(state.phase)){
-    state.balls.filter(b=>b.settled).forEach(b=>drawBubble(b));
-    state.balls.filter(b=>!b.settled).forEach(b=>drawBubble(b));
+    state.balls.filter(b=>b.settled).forEach(b=>drawJiggly(b));
+    state.balls.filter(b=>!b.settled).forEach(b=>drawJiggly(b));
+  }
+  if(state.phase==='duck'){
+    for(const b of state.waterBubbles){
+      ctx.save();ctx.globalAlpha=clamp(b.alpha,0,1);
+      drawJiggly({x:b.x,y:b.y,r:b.r*b.scale,color:b.color,kind:'target',seed:b.seed,baseX:b.baseX});
+      ctx.restore();
+    }
+    drawDuck(ctx,state.duck.x,state.duck.y,duckSize(),state.duck.face,state.duck.bob);
   }
   if(state.phase==='giant'){
     const r=giantRadius();drawBubble({x:W*.5,y:H*.43,r,color:state.selectedColor,kind:'giant'});
     drawGiantSteps();
   }
-  if(['soap','soap-vanish','my','reverse','giant','burst','result','message'].includes(state.phase))state.particles.forEach(drawParticle);
+  if(['soap','soap-vanish','my','reverse','duck','giant','burst','result','message'].includes(state.phase))state.particles.forEach(drawParticle);
   if(state.guideUntil&&!$('gestureGuide').hidden){
       const progress=clamp(1-state.guideUntil/3500,0,1);
     $('guideProgress').style.width=(progress*100).toFixed(1)+'%';
@@ -1167,7 +1917,7 @@ function render(now){
   }
   if(!$('navigationScreen').hidden){
     navDemoCtx.clearRect(0,0,navDemoCanvas.width,navDemoCanvas.height);
-    drawIndexTapDemo(navDemoCtx,now/1000);
+    if(state.mode==='mouse')drawMouseClickDemo(navDemoCtx,now/1000);else drawIndexTapDemo(navDemoCtx,now/1000);
   }
 }
 function animation(now){
@@ -1182,6 +1932,10 @@ function animation(now){
   selectViaIndexDwell(now);
   update(dt,now,rawDt);
   // Expire gesture edges that arrived during transitions/timers.
+  if(mouse.pressAt&&now-mouse.pressAt>390)mouse.pressAt=0;
+  if(mouse.releaseAt&&now-mouse.releaseAt>390)mouse.releaseAt=0;
+  const nextBtn=$('nextStageBtn'),nextOff=!PLAY_PHASES.includes(state.phase)||state.paused||state.rewinding;
+  if(nextBtn.disabled!==nextOff)nextBtn.disabled=nextOff; // not while paused, in transitions or on stage cards
   if(handInput.pinchAt&&now-handInput.pinchAt>390)handInput.pinchAt=0;
   if(handInput.releaseAt&&now-handInput.releaseAt>390)handInput.releaseAt=0;
   render(now);requestAnimationFrame(animation);
